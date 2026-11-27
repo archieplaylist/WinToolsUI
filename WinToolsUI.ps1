@@ -1,13 +1,590 @@
-# Requires -Version 5.1
+#Requires -Version 5.1
 param(
-    [switch]$RunHidden
+    [switch]$RunHidden,
+    [switch]$LoadFunctionsOnly
 )
+
+#region Pure Helpers & Parsers
+
+function Format-WingetLogLine {
+    param([Parameter(Mandatory = $false)]$RawLine)
+    if ($null -eq $RawLine) { return [PSCustomObject]@{ Skip = $true; IsProgress = $false; Progress = $null; Text = $null } }
+    $str = $RawLine.ToString()
+
+    # 1. Strip ANSI escape sequences
+    $str = $str -replace "\x1B\[[0-9;]*[a-zA-Z]", ""
+
+    # 2. Catch Winget's raw download output with units (e.g., "512 KB / 10.5 MB")
+    if ($str -match '(?<curr>\d+(?:\.\d+)?)\s*(?<currUnit>[KMG]?B)\s*/\s*(?<tot>\d+(?:\.\d+)?)\s*(?<totUnit>[KMG]?B)') {
+        try {
+            $unitMap = @{ 'B' = 1.0; 'KB' = 1024.0; 'MB' = 1048576.0; 'GB' = 1073741824.0 }
+            $currUnit = $matches['currUnit'].ToUpperInvariant()
+            $totUnit  = $matches['totUnit'].ToUpperInvariant()
+            $cBytes = [double]$matches['curr'] * $unitMap[$currUnit]
+            $tBytes = [double]$matches['tot']  * $unitMap[$totUnit]
+            if ($tBytes -gt 0) {
+                $pct = [int][math]::Round(($cBytes / $tBytes) * 100)
+                if ($pct -gt 100) { $pct = 100 }
+                if ($pct -lt 0) { $pct = 0 }
+
+                $barCount = [math]::Floor($pct / 5)
+                $bars = ([char]0x2588).ToString() * $barCount
+                $spaces = ([char]0x2592).ToString() * (20 - $barCount)
+
+                return [PSCustomObject]@{
+                    Skip       = $false
+                    IsProgress = $true
+                    Progress   = $pct
+                    Text       = "[PROGRESS] Downloading: [$bars$spaces] $pct% ($($matches['curr']) $currUnit / $($matches['tot']) $totUnit)"
+                }
+            }
+        } catch {}
+        return [PSCustomObject]@{ Skip = $true; IsProgress = $false; Progress = $null; Text = $null }
+    }
+
+    # 3. Extract Percentage (only when it looks like a progress line, clamped 0..100)
+    if ($str -match '(?:^|[\s\[\(])(?<pct>\d{1,3})(?:\.\d+)?\s*%(?:$|[\s\]\)])') {
+        $pct = [int]$matches['pct']
+        if ($pct -ge 0 -and $pct -le 100) {
+            $barCount = [math]::Floor($pct / 5)
+            $bars = ([char]0x2588).ToString() * $barCount
+            $spaces = ([char]0x2592).ToString() * (20 - $barCount)
+
+            return [PSCustomObject]@{
+                Skip       = $false
+                IsProgress = $true
+                Progress   = $pct
+                Text       = "[PROGRESS] Progress: [$bars$spaces] $pct%"
+            }
+        }
+    }
+
+    # 4. Strip Control Characters (Backspaces, Carriage Returns)
+    $str = $str -replace "[\b\r]", ""
+    $str = $str.Trim()
+
+    if ([string]::IsNullOrWhiteSpace($str)) {
+        return [PSCustomObject]@{ Skip = $true; IsProgress = $false; Progress = $null; Text = $null }
+    }
+
+    # 5. Ignore isolated spinner characters and stray raw progress blocks
+    if ($str -in @('\', '|', '/', '-')) {
+        return [PSCustomObject]@{ Skip = $true; IsProgress = $false; Progress = $null; Text = $null }
+    }
+    if ($str -match '[\u2588\u2591\u2592\u2593]') {
+        return [PSCustomObject]@{ Skip = $true; IsProgress = $false; Progress = $null; Text = $null }
+    }
+
+    return [PSCustomObject]@{
+        Skip       = $false
+        IsProgress = $false
+        Progress   = $null
+        Text       = $str
+    }
+}
+
+function ConvertFrom-WingetOutput {
+    param($RawLines)
+    $parsed = [System.Collections.Generic.List[psobject]]::new()
+    if (-not $RawLines) { return @() }
+
+    # Normalize lines (strip CR and trailing spinner prefix before header)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($r in @($RawLines)) {
+        if ($null -ne $r) {
+            $clean = ($r.ToString() -replace "\x1B\[[0-9;]*[a-zA-Z]", "")
+            if ($clean.Contains("`r")) {
+                $segments = $clean -split "`r"
+                $clean = $segments[$segments.Count - 1]
+            }
+            $lines.Add($clean)
+        }
+    }
+
+    # 1. Find the header line and dashes line
+    $headerIdx = -1
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match "^-{5,}") {
+            $headerIdx = $i - 1
+            break
+        }
+    }
+
+    if ($headerIdx -lt 0) { return @() }
+
+    $headerLine = $lines[$headerIdx]
+
+    # 2. Find column start indices (split on 2+ spaces, plus single-space adjacent 'Available Source' / 'Version Source')
+    $colIndices = [System.Collections.Generic.List[int]]::new()
+    $colNames   = [System.Collections.Generic.List[string]]::new()
+    $headerMatches = [regex]::Matches($headerLine, '\S+(?: \S+)*')
+    foreach ($m in $headerMatches) {
+        $textVal = $m.Value
+        $splitMatch = [regex]::Match($textVal, '^(.+?)\s+(Source|Quelle|Origen|Origine|Match)$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($splitMatch.Success) {
+            $firstPart  = $splitMatch.Groups[1].Value
+            $secondPart = $splitMatch.Groups[2].Value
+            $colIndices.Add($m.Index)
+            $colNames.Add($firstPart.Trim().ToLowerInvariant())
+            $colIndices.Add($m.Index + $splitMatch.Groups[2].Index)
+            $colNames.Add($secondPart.Trim().ToLowerInvariant())
+        } else {
+            $colIndices.Add($m.Index)
+            $colNames.Add($textVal.Trim().ToLowerInvariant())
+        }
+    }
+
+    if ($colIndices.Count -lt 3) { return @() }
+
+    # Determine semantic column indices (supports header-name lookup with positional fallback)
+    $availCol  = -1
+    $sourceCol = -1
+    for ($c = 3; $c -lt $colNames.Count; $c++) {
+        $h = $colNames[$c]
+        if ($availCol -lt 0 -and $h -match 'avail|verf|disp|aktual') { $availCol = $c }
+        elseif ($sourceCol -lt 0 -and $h -match 'source|quelle|origen|origine|match') { $sourceCol = $c }
+    }
+    if ($availCol -lt 0 -and $sourceCol -lt 0) {
+        if ($colIndices.Count -ge 5) { $availCol = 3; $sourceCol = 4 }
+        elseif ($colIndices.Count -eq 4) { $sourceCol = 3 }
+    } elseif ($availCol -ge 0 -and $sourceCol -lt 0 -and $colIndices.Count -gt ($availCol + 1)) {
+        $sourceCol = $availCol + 1
+    }
+
+    # 3. Parse data lines using fixed-width indexing
+    for ($i = $headerIdx + 2; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -match "^[0-9]+ upgrades available") { continue }
+        if ($line -match "^The following packages have an upgrade") { continue }
+
+        $cols = [System.Collections.Generic.List[string]]::new()
+        for ($c = 0; $c -lt $colIndices.Count; $c++) {
+            $start = $colIndices[$c]
+            if ($start -ge $line.Length) {
+                $cols.Add("")
+            } else {
+                $len = if ($c -eq $colIndices.Count - 1) { $line.Length - $start } else { $colIndices[$c + 1] - $start }
+                if ($start + $len -gt $line.Length) { $len = $line.Length - $start }
+
+                $val = $line.Substring($start, $len).Trim()
+                # Strip ellipsis and OEM encoding artifacts safely using Regex Unicode Hex
+                $val = $val -replace '(\u0393\u00C7\u00AA)+$', ''
+                $val = $val -replace '(\u0393\u00C7\u00F6)+$', ''
+                $val = $val -replace '\u2026+$', ''
+                $cols.Add($val.Trim())
+            }
+        }
+
+        if ($cols.Count -ge 3 -and -not [string]::IsNullOrWhiteSpace($cols[1])) {
+            $extra  = if ($availCol -ge 0 -and $availCol -lt $cols.Count) { $cols[$availCol] } else { "" }
+            $source = if ($sourceCol -ge 0 -and $sourceCol -lt $cols.Count) { $cols[$sourceCol] } else { "" }
+            $hasUpdate = (-not [string]::IsNullOrWhiteSpace($extra) -and $extra -ne "Unknown" -and $extra -notmatch "^<")
+
+            $parsed.Add([PSCustomObject]@{
+                Name             = $cols[0]
+                Id               = $cols[1]
+                Version          = $cols[2]
+                Extra            = $extra
+                Source           = $source
+                HasUpdate        = $hasUpdate
+                Manager          = "Winget"
+                UninstallCommand = $null
+                IsSelected       = $false
+            })
+        }
+    }
+    return @($parsed)
+}
+
+function ConvertFrom-ChocoOutput {
+    param($RawLines)
+    $parsed = [System.Collections.Generic.List[psobject]]::new()
+    foreach ($line in @($RawLines)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -notmatch '\|') { continue }
+        $parts = $line -split '\|'
+        if ($parts.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace($parts[0])) {
+            $parsed.Add([PSCustomObject]@{
+                Name             = $parts[0].Trim()
+                Id               = $parts[0].Trim()
+                Version          = $parts[1].Trim()
+                Extra            = ""
+                Source           = "chocolatey"
+                HasUpdate        = $false
+                Manager          = "Chocolatey"
+                UninstallCommand = $null
+                IsSelected       = $false
+            })
+        }
+    }
+    return @($parsed)
+}
+
+function ConvertFrom-ChocoOutdated {
+    param($RawLines)
+    # choco outdated -r output: Name|Current Version|Available Version|Pinned
+    $updates = @{}
+    foreach ($line in @($RawLines)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -notmatch '\|') { continue }
+        $parts = $line -split '\|'
+        if ($parts.Count -ge 3) {
+            $updates[$parts[0].Trim()] = $parts[2].Trim()
+        }
+    }
+    return $updates
+}
+
+function Split-InstalledApps {
+    param($Apps)
+    $desktop = [System.Collections.Generic.List[psobject]]::new()
+    $windows = [System.Collections.Generic.List[psobject]]::new()
+    foreach ($app in @($Apps)) {
+        if ($null -eq $app) { continue }
+        $isStore = ($app.Source -eq 'msstore') -or ($app.Manager -eq 'NativeAppx') -or ($app.Id -match '_[a-zA-Z0-9]{13}$') -or ($app.Id -match '^MSIX\\')
+        if ($isStore) { $windows.Add($app) } else { $desktop.Add($app) }
+    }
+    return [PSCustomObject]@{
+        DesktopApps = @($desktop)
+        WindowsApps = @($windows)
+    }
+}
+
+function Split-CommandLine {
+    param([string]$CommandLine)
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $null }
+    $trimmed = $CommandLine.Trim()
+    if ($trimmed.StartsWith('"')) {
+        $endQuote = $trimmed.IndexOf('"', 1)
+        if ($endQuote -gt 1) {
+            $exe = $trimmed.Substring(1, $endQuote - 1)
+            $args = $trimmed.Substring($endQuote + 1).Trim()
+            return [PSCustomObject]@{ FilePath = $exe; Arguments = $args }
+        }
+    }
+    if ($trimmed -match '^(?<exe>[^\s"]+\.(?:exe|msi|bat|cmd))(?:\s+(?<args>.*))?$') {
+        return [PSCustomObject]@{ FilePath = $matches['exe']; Arguments = ($matches['args'] -as [string]) }
+    }
+    return $null
+}
+
+function Test-OdbcRegFile {
+    param([string]$FilePath)
+    $nonOdbcKeys = [System.Collections.Generic.List[string]]::new()
+    if (-not (Test-Path -LiteralPath $FilePath)) {
+        return [PSCustomObject]@{ IsValid = $false; IsOdbcOnly = $false; NonOdbcKeys = @(); Error = "File not found." }
+    }
+    try {
+        $lines = Get-Content -LiteralPath $FilePath -ErrorAction Stop
+        $hasHeader = $false
+        foreach ($line in $lines) {
+            $t = $line.Trim()
+            if ($t -match '^(Windows Registry Editor Version 5\.00|REGEDIT4)$') { $hasHeader = $true; continue }
+            if ($t -match '^\[(-?HKEY_[^\]]+)\]$') {
+                $key = $matches[1].TrimStart('-')
+                if ($key -notmatch '^HKEY_(LOCAL_MACHINE\\SOFTWARE\\(WOW6432Node\\)?ODBC\\ODBC\.INI|CURRENT_USER\\Software\\ODBC\\ODBC\.INI)(\\|$)') {
+                    $nonOdbcKeys.Add($key)
+                }
+            }
+        }
+        return [PSCustomObject]@{
+            IsValid     = $hasHeader
+            IsOdbcOnly  = ($hasHeader -and $nonOdbcKeys.Count -eq 0)
+            NonOdbcKeys = @($nonOdbcKeys)
+            Error       = if ($hasHeader) { $null } else { "Missing valid .reg header." }
+        }
+    } catch {
+        return [PSCustomObject]@{ IsValid = $false; IsOdbcOnly = $false; NonOdbcKeys = @(); Error = $_.Exception.Message }
+    }
+}
+
+function Get-SafeLeftoverPaths {
+    param(
+        [string]$AppId,
+        [string]$AppName,
+        [string]$Manager = "Winget",
+        [string[]]$BaseDirs = @($env:LOCALAPPDATA, $env:APPDATA, $env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)}),
+        [string[]]$RegBases = @("HKCU:\SOFTWARE", "HKLM:\SOFTWARE")
+    )
+
+    $terms = [System.Collections.Generic.List[string]]::new()
+
+    # Do not derive path tokens from Native registry uninstall commands or Appx PackageFullNames
+    if ($Manager -notin @('Native', 'NativeAppx') -and -not [string]::IsNullOrWhiteSpace($AppId)) {
+        if ($AppId -notmatch '[:*?"<>|]' -and $AppId -notmatch '\.\.') {
+            $parts = $AppId -split '\.'
+            if ($parts.Count -ge 2) {
+                $terms.Add("$($parts[0])\$($parts[1])")
+                $terms.Add($parts[1])
+            } else {
+                $terms.Add($AppId)
+            }
+        }
+    }
+
+    # Extract the first distinct safe word of the App Name
+    if (-not [string]::IsNullOrWhiteSpace($AppName)) {
+        $nameWord = ($AppName -split '\s+') | Where-Object { $_.Length -gt 3 -and $_ -match '^[a-zA-Z0-9_-]+$' } | Select-Object -First 1
+        if ($nameWord) { $terms.Add($nameWord) }
+    }
+
+    # Strict blacklist to prevent matching OS/Shared components or generic words
+    $unsafe = @(
+        'microsoft','windows','intel','amd','nvidia','system','software','common','program','programs',
+        'google','apple','adobe','oracle','java','video','music','documents','desktop','downloads',
+        'users','admin','local','roaming','temp','open','free','smart','driver','update','runtime',
+        'redistributable','visual','studio','office','driver','tools','utility','client','server'
+    )
+
+    $validTerms = $terms | Where-Object {
+        $t = $_
+        if ([string]::IsNullOrWhiteSpace($t) -or $t.Length -le 3) { return $false }
+        if ($t -match '(\.\.|[:*?"<>|\[\]])') { return $false }
+        $segments = $t.ToLowerInvariant() -split '\\'
+        if ($segments[-1] -in $unsafe) { return $false }
+        if ($t.ToLowerInvariant() -in $unsafe) { return $false }
+        return $true
+    } | Select-Object -Unique
+
+    $leftovers = [System.Collections.Generic.List[psobject]]::new()
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($term in $validTerms) {
+        foreach ($dir in $BaseDirs) {
+            if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+            $p = Join-Path $dir $term
+            if ($p.Length -gt ($dir.Length + 2) -and (Test-Path -LiteralPath $p -ErrorAction SilentlyContinue)) {
+                if ($seen.Add($p)) {
+                    $leftovers.Add([PSCustomObject]@{ Selected = $false; Type = "Folder"; Path = $p })
+                }
+            }
+        }
+        foreach ($reg in $RegBases) {
+            if ([string]::IsNullOrWhiteSpace($reg)) { continue }
+            $p = Join-Path $reg $term
+            if ($p.Length -gt ($reg.Length + 2) -and (Test-Path -LiteralPath $p -ErrorAction SilentlyContinue)) {
+                if ($seen.Add($p)) {
+                    $leftovers.Add([PSCustomObject]@{ Selected = $false; Type = "Registry"; Path = $p })
+                }
+            }
+        }
+    }
+    return @($leftovers)
+}
+
+#endregion
+
+#region Data-Driven Optimize Registry Table
+
+function Get-OptimizeRegistryMap {
+    return @(
+        # --- CUSTOMIZATION ---
+        @{ Key = 'DarkSystem';          Control = 'ChkDarkSystem';          Category = 'Customization'; Label = 'Dark Mode for Windows';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'SystemUsesLightTheme'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'DarkApps';            Control = 'ChkDarkApps';            Category = 'Customization'; Label = 'Dark Mode for Apps';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'AppsUseLightTheme'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'DisableTransparency'; Control = 'ChkDisableTransparency'; Category = 'Customization'; Label = 'Disable Transparency Effects';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'EnableTransparency'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'TaskbarAccent';       Control = 'ChkTaskbarAccent';       Category = 'Customization'; Label = 'Taskbar Accent Color';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'ColorPrevalence'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'TitlebarAccent';      Control = 'ChkTitlebarAccent';      Category = 'Customization'; Label = 'Titlebar Accent Color';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\DWM'; Name = 'ColorPrevalence'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'TaskbarLeft';         Control = 'ChkTaskbarLeft';         Category = 'Customization'; Label = 'Align Taskbar Left';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'TaskbarAl'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'HideSearch';          Control = 'ChkHideSearch';          Category = 'Customization'; Label = 'Hide Taskbar Search';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search'; Name = 'SearchboxTaskbarMode'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'HideTaskView';        Control = 'ChkHideTaskView';        Category = 'Customization'; Label = 'Hide Task View Button';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'ShowTaskViewButton'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'HideChat';            Control = 'ChkHideChat';            Category = 'Customization'; Label = 'Hide Chat Button';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'TaskbarMn'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'StartMorePins';       Control = 'ChkStartMorePins';       Category = 'Customization'; Label = 'Start Menu More Pins';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_Layout'; Type = 'DWord'; On = 1; Off = $null }) }
+        @{ Key = 'StartHideRecentApps'; Control = 'ChkStartHideRecentApps'; Category = 'Customization'; Label = 'Hide Recently Added Apps';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'HideRecentlyAddedApps'; Type = 'DWord'; On = 1; Off = $null }) }
+        @{ Key = 'StartHideMostUsed';   Control = 'ChkStartHideMostUsed';   Category = 'Customization'; Label = 'Hide Most Used Apps';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'ShowOrHideMostUsedApps'; Type = 'DWord'; On = 2; Off = $null }) }
+        @{ Key = 'StartHideRecentDocs'; Control = 'ChkStartHideRecentDocs'; Category = 'Customization'; Label = 'Hide Recommended/Recent Files';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackDocs'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'ExpHidden';           Control = 'ChkExpHidden';           Category = 'Customization'; Label = 'Show Hidden Files';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Hidden'; Type = 'DWord'; On = 1; Off = 2 }) }
+        @{ Key = 'ExpExt';              Control = 'ChkExpExt';              Category = 'Customization'; Label = 'Show File Extensions';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'HideFileExt'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'ExpThisPC';           Control = 'ChkExpThisPC';           Category = 'Customization'; Label = 'Open Explorer to This PC';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'LaunchTo'; Type = 'DWord'; On = 1; Off = 2 }) }
+        @{ Key = 'ExpCompact';          Control = 'ChkExpCompact';          Category = 'Customization'; Label = 'Explorer Compact View';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'UseCompactMode'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'ExpClassicMenu';      Control = 'ChkExpClassicMenu';      Category = 'Customization'; Label = 'Classic Context Menu';
+           Mode = 'ClassicMenuKey'; KeyPath = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}'; Entries = @() }
+
+        # --- PRIVACY & ADS ---
+        @{ Key = 'Telemetry';     Control = 'ChkTelemetry';     Category = 'Privacy'; Label = 'Disabling Windows Telemetry (DiagTrack)';
+           Entries = @(
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'; Name = 'AllowTelemetry'; Type = 'DWord'; On = 0; Off = 3 },
+               @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\DiagTrack'; Name = 'Start'; Type = 'DWord'; On = 4; Off = 2 }
+           ) }
+        @{ Key = 'Activity';      Control = 'ChkActivity';      Category = 'Privacy'; Label = 'Disabling Activity History';
+           Entries = @(
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'EnableActivityFeed'; Type = 'DWord'; On = 0; Off = 1 },
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'PublishUserActivities'; Type = 'DWord'; On = 0; Off = 1 }
+           ) }
+        @{ Key = 'TailoredExp';   Control = 'ChkTailoredExp';   Category = 'Privacy'; Label = 'Disabling Tailored Experiences';
+           Entries = @(@{ Path = 'HKCU:\Software\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableTailoredExperiencesWithDiagnosticData'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'StartAds';      Control = 'ChkStartAds';      Category = 'Privacy'; Label = 'Disabling Start Menu Suggested Apps';
+           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SubscribedContent-338388Enabled'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'LockScreenAds'; Control = 'ChkLockScreenAds'; Category = 'Privacy'; Label = 'Disabling Lock Screen Tips';
+           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SubscribedContent-338387Enabled'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'ExplorerAds';   Control = 'ChkExplorerAds';   Category = 'Privacy'; Label = 'Disabling File Explorer Notifications';
+           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'ShowSyncProviderNotifications'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'WelcomeExp';    Control = 'ChkWelcomeExp';    Category = 'Privacy'; Label = 'Disabling Windows Welcome Experience';
+           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SubscribedContent-310093Enabled'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'AdId';          Control = 'ChkAdId';          Category = 'Privacy'; Label = 'Disabling Advertising ID';
+           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo'; Name = 'Enabled'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'Consumer';      Control = 'ChkConsumer';      Category = 'Privacy'; Label = 'Disabling Windows Consumer Features';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableWindowsConsumerFeatures'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'WER';           Control = 'ChkWER';           Category = 'Privacy'; Label = 'Disabling Windows Error Reporting';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting'; Name = 'Disabled'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'Feedback';      Control = 'ChkFeedback';      Category = 'Privacy'; Label = 'Disabling Feedback Prompts';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'; Name = 'DoNotShowFeedbackNotifications'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'BingSearch';    Control = 'ChkBingSearch';    Category = 'Privacy'; Label = 'Disabling Bing Web Search in Start Menu';
+           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'DisableSearchBoxSuggestions'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'Copilot';       Control = 'ChkCopilot';       Category = 'Privacy'; Label = 'Disabling Windows Copilot & AI Features';
+           Entries = @(@{ Path = 'HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot'; Name = 'TurnOffWindowsCopilot'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'Widgets';       Control = 'ChkWidgets';       Category = 'Privacy'; Label = 'Disabling Taskbar Widgets / News & Interests';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh'; Name = 'AllowNewsAndInterests'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'WifiSense';     Control = 'ChkWifiSense';     Category = 'Privacy'; Label = 'Disabling Wi-Fi Sense';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config'; Name = 'AutoConnectAllowedOEM'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'Location';      Control = 'ChkLocation';      Category = 'Privacy'; Label = 'Disabling System-wide Location Services';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors'; Name = 'DisableLocation'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'AppLaunch';     Control = 'ChkAppLaunch';     Category = 'Privacy'; Label = 'Disabling App Launch Tracking';
+           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackProgs'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'Language';      Control = 'ChkLanguage';      Category = 'Privacy'; Label = 'Disabling Language List Website Access';
+           Entries = @(@{ Path = 'HKCU:\Control Panel\International\User Profile'; Name = 'HttpAcceptLanguageOptOut'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'Speech';        Control = 'ChkSpeech';        Category = 'Privacy'; Label = 'Disabling Online Speech Recognition';
+           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy'; Name = 'HasAccepted'; Type = 'DWord'; On = 0; Off = 1 }) }
+        @{ Key = 'Workplace';     Control = 'ChkWorkplace';     Category = 'Privacy'; Label = 'Blocking Workplace Join Prompts';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WorkplaceJoin'; Name = 'BlockAADWorkplaceJoin'; Type = 'DWord'; On = 1; Off = $null }) }
+        @{ Key = 'OneDrive';      Control = 'ChkOneDrive';      Category = 'Privacy'; Label = 'Disabling OneDrive Automatic Folder Backups';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\OneDrive'; Name = 'KFMBlockOptIn'; Type = 'DWord'; On = 1; Off = $null }) }
+        @{ Key = 'BitLocker';     Control = 'ChkBitLocker';     Category = 'Privacy'; Label = 'Preventing BitLocker Auto-Encryption';
+           Entries = @(@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker'; Name = 'PreventDeviceEncryption'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'Maintenance';   Control = 'ChkMaintenance';   Category = 'Privacy'; Label = 'Disabling Automatic System Maintenance';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance'; Name = 'MaintenanceDisabled'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'RemoteAssist';  Control = 'ChkRemoteAssist';  Category = 'Privacy'; Label = 'Disabling Remote Assistance Connections';
+           Entries = @(@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance'; Name = 'fAllowToGetHelp'; Type = 'DWord'; On = 0; Off = 1 }) }
+
+        # --- ADVANCED PRIVACY (O&O) ---
+        @{ Key = 'AppCamera';         Control = 'ChkAppCamera';         Category = 'Privacy'; Label = 'Denying Apps Access to Camera';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessCamera'; Type = 'DWord'; On = 2; Off = $null }) }
+        @{ Key = 'AppMic';            Control = 'ChkAppMic';            Category = 'Privacy'; Label = 'Denying Apps Access to Microphone';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessMicrophone'; Type = 'DWord'; On = 2; Off = $null }) }
+        @{ Key = 'AppAccountInfo';    Control = 'ChkAppAccountInfo';    Category = 'Privacy'; Label = 'Denying Apps Access to Account Info';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessAccountInfo'; Type = 'DWord'; On = 2; Off = $null }) }
+        @{ Key = 'AppContacts';       Control = 'ChkAppContacts';       Category = 'Privacy'; Label = 'Denying Apps Access to Contacts';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessContacts'; Type = 'DWord'; On = 2; Off = $null }) }
+        @{ Key = 'AppCalendar';       Control = 'ChkAppCalendar';       Category = 'Privacy'; Label = 'Denying Apps Access to Calendar';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessCalendar'; Type = 'DWord'; On = 2; Off = $null }) }
+        @{ Key = 'AppEmail';          Control = 'ChkAppEmail';          Category = 'Privacy'; Label = 'Denying Apps Access to Email';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessEmail'; Type = 'DWord'; On = 2; Off = $null }) }
+        @{ Key = 'AppCallHistory';    Control = 'ChkAppCallHistory';    Category = 'Privacy'; Label = 'Denying Apps Access to Call History';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessCallHistory'; Type = 'DWord'; On = 2; Off = $null }) }
+        @{ Key = 'AppTasks';          Control = 'ChkAppTasks';          Category = 'Privacy'; Label = 'Denying Apps Access to Tasks';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessTasks'; Type = 'DWord'; On = 2; Off = $null }) }
+        @{ Key = 'AppMessages';       Control = 'ChkAppMessages';       Category = 'Privacy'; Label = 'Denying Apps Access to Messages';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessMessaging'; Type = 'DWord'; On = 2; Off = $null }) }
+        @{ Key = 'DefenderTelemetry'; Control = 'ChkDefenderTelemetry'; Category = 'Privacy'; Label = 'Disabling Windows Defender Telemetry (Spynet)';
+           Entries = @(
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet'; Name = 'SpynetReporting'; Type = 'DWord'; On = 0; Off = $null },
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet'; Name = 'SubmitSamplesConsent'; Type = 'DWord'; On = 2; Off = $null }
+           ) }
+        @{ Key = 'SmartScreen';       Control = 'ChkSmartScreen';       Category = 'Privacy'; Label = 'Disabling SmartScreen Filter';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'EnableSmartScreen'; Type = 'DWord'; On = 0; Off = $null }) }
+        @{ Key = 'P2PUpdate';         Control = 'ChkP2PUpdate';         Category = 'Privacy'; Label = 'Disabling Windows Update Peer-to-Peer';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'; Name = 'DODownloadMode'; Type = 'DWord'; On = 0; Off = $null }) }
+        @{ Key = 'Cortana';           Control = 'ChkCortana';           Category = 'Privacy'; Label = 'Disabling Cortana';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'; Name = 'AllowCortana'; Type = 'DWord'; On = 0; Off = $null }) }
+        @{ Key = 'CEIP';              Control = 'ChkCEIP';              Category = 'Privacy'; Label = 'Disabling Customer Experience Improvement Program';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows'; Name = 'CEIPEnable'; Type = 'DWord'; On = 0; Off = $null }) }
+        @{ Key = 'Handwriting';       Control = 'ChkHandwriting';       Category = 'Privacy'; Label = 'Disabling Typing and Inking Telemetry';
+           Entries = @(
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\TabletPC'; Name = 'PreventHandwritingDataSharing'; Type = 'DWord'; On = 1; Off = $null },
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\InputPersonalization'; Name = 'AllowInputPersonalization'; Type = 'DWord'; On = 0; Off = $null },
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\InputPersonalization'; Name = 'RestrictImplicitTextCollection'; Type = 'DWord'; On = 1; Off = $null }
+           ) }
+        @{ Key = 'AutoDriverUpdate';  Control = 'ChkAutoDriverUpdate';  Category = 'Privacy'; Label = 'Disabling Automatic Driver Updates';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'ExcludeWUDriversInQualityUpdate'; Type = 'DWord'; On = 1; Off = $null }) }
+        @{ Key = 'EdgeTelemetry';     Control = 'ChkEdgeTelemetry';     Category = 'Privacy'; Label = 'Disabling Microsoft Edge Telemetry';
+           Entries = @(
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'DiagnosticData'; Type = 'DWord'; On = 0; Off = $null },
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'SendSiteInfoToImproveServices'; Type = 'DWord'; On = 0; Off = $null }
+           ) }
+        @{ Key = 'EdgeCopilot';       Control = 'ChkEdgeCopilot';       Category = 'Privacy'; Label = 'Disabling Microsoft Edge Copilot & Sidebar';
+           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'HubsSidebarEnabled'; Type = 'DWord'; On = 0; Off = $null }) }
+        @{ Key = 'EdgeSearchAds';     Control = 'ChkEdgeSearchAds';     Category = 'Privacy'; Label = 'Disabling Microsoft Edge Search Suggestions';
+           Entries = @(
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'SearchSuggestEnabled'; Type = 'DWord'; On = 0; Off = $null },
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'ResolveNavigationErrorsUseWebService'; Type = 'DWord'; On = 0; Off = $null }
+           ) }
+
+        # --- PERFORMANCE & GAMING ---
+        @{ Key = 'GameMode';          Control = 'ChkGameMode';          Category = 'Performance'; Label = 'Enabling Windows Game Mode';
+           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\GameBar'; Name = 'AutoGameModeEnabled'; Type = 'DWord'; On = 1; Off = 0 }) }
+        @{ Key = 'CpuPriority';       Control = 'ChkCpuPriority';       Category = 'Performance'; Label = 'Optimizing CPU/GPU Priority & Responsiveness';
+           Entries = @(
+               @{ Path = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games'; Name = 'Priority'; Type = 'DWord'; On = 6; Off = 2 },
+               @{ Path = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games'; Name = 'Scheduling Category'; Type = 'String'; On = 'High'; Off = 'Medium' },
+               @{ Path = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games'; Name = 'GPU Priority'; Type = 'DWord'; On = 8; Off = 2 },
+               @{ Path = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'; Name = 'SystemResponsiveness'; Type = 'DWord'; On = 10; Off = 20 }
+           ) }
+        @{ Key = 'HwSchMode';         Control = 'ChkHwSchMode';         Category = 'Performance'; Label = 'Enabling Hardware-Accelerated GPU Scheduling';
+           Entries = @(@{ Path = 'HKLM:\System\CurrentControlSet\Control\GraphicsDrivers'; Name = 'HwSchMode'; Type = 'DWord'; On = 2; Off = 1 }) }
+        @{ Key = 'FSO';               Control = 'ChkFSO';               Category = 'Performance'; Label = 'Disabling Fullscreen Optimizations';
+           Entries = @(@{ Path = 'HKCU:\System\GameConfigStore'; Name = 'GameDVR_FSEBehaviorMode'; Type = 'DWord'; On = 2; Off = 0 }) }
+        @{ Key = 'GameDVR';           Control = 'ChkGameDVR';           Category = 'Performance'; Label = 'Disabling Xbox Game DVR & Game Bar';
+           Entries = @(
+               @{ Path = 'HKCU:\System\GameConfigStore'; Name = 'GameDVR_Enabled'; Type = 'DWord'; On = 0; Off = 1 },
+               @{ Path = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\GameConfigStore'; Name = 'GameDVR_Enabled'; Type = 'DWord'; On = 0; Off = 1 },
+               @{ Path = 'HKLM:\Software\Policies\Microsoft\Windows\GameDVR'; Name = 'AllowGameDVR'; Type = 'DWord'; On = 0; Off = $null },
+               @{ Path = 'HKCU:\Software\Microsoft\GameBar'; Name = 'UseNexusForGameBarEnabled'; Type = 'DWord'; On = 0; Off = 1 },
+               @{ Path = 'HKCU:\Software\Microsoft\GameBar'; Name = 'ShowStartupPanel'; Type = 'DWord'; On = 0; Off = 1 }
+           ) }
+        @{ Key = 'MouseAccel';        Control = 'ChkMouseAccel';        Category = 'Performance'; Label = 'Disabling Enhance Pointer Precision';
+           Entries = @(
+               @{ Path = 'HKCU:\Control Panel\Mouse'; Name = 'MouseSpeed'; Type = 'String'; On = '0'; Off = '1' },
+               @{ Path = 'HKCU:\Control Panel\Mouse'; Name = 'MouseThreshold1'; Type = 'String'; On = '0'; Off = '6' },
+               @{ Path = 'HKCU:\Control Panel\Mouse'; Name = 'MouseThreshold2'; Type = 'String'; On = '0'; Off = '10' }
+           ) }
+        @{ Key = 'MenuDelay';         Control = 'ChkMenuDelay';         Category = 'Performance'; Label = 'Disabling Menu Show Delay';
+           Entries = @(@{ Path = 'HKCU:\Control Panel\Desktop'; Name = 'MenuShowDelay'; Type = 'String'; On = '0'; Off = '400' }) }
+        @{ Key = 'StartupDelay';      Control = 'ChkStartupDelay';      Category = 'Performance'; Label = 'Disabling Startup Delay for Apps';
+           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize'; Name = 'StartupDelayInMSec'; Type = 'DWord'; On = 0; Off = $null }) }
+        @{ Key = 'BackgroundApps';    Control = 'ChkBackgroundApps';    Category = 'Performance'; Label = 'Disabling Apps Running in Background';
+           Entries = @(
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsRunInBackground'; Type = 'DWord'; On = 2; Off = $null },
+               @{ Path = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsRunInBackground'; Type = 'DWord'; On = 2; Off = $null }
+           ) }
+        @{ Key = 'NetworkThrottling'; Control = 'ChkNetworkThrottling'; Category = 'Performance'; Label = 'Disabling Network Throttling for Gaming';
+           Entries = @(@{ Path = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'; Name = 'NetworkThrottlingIndex'; Type = 'DWord'; On = -1; Off = 10; ReadValues = @('-1', '4294967295') }) }
+        @{ Key = 'StorageSense';      Control = 'ChkStorageSense';      Category = 'Performance'; Label = 'Enabling Storage Sense';
+           Entries = @(
+               @{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'; Name = '01'; Type = 'DWord'; On = 1; Off = 0 },
+               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense'; Name = 'AllowStorageSenseGlobal'; Type = 'DWord'; On = 1; Off = 0 }
+           ) }
+    )
+}
+
+#endregion
+
+if ($LoadFunctionsOnly) { return }
+
+#region Bootstrap & Pre-Flight Checks
 
 $isActualAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 # --- Auto-Elevate and Self-Relaunch to Hide Console ---
 if (-not $RunHidden) {
-    $psArgs = @("-ExecutionPolicy", "Bypass", "-File", $PSCommandPath, "-RunHidden")
+    $quotedScript = "`"$PSCommandPath`""
+    $psArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $quotedScript, "-RunHidden")
     if (-not $isActualAdmin) {
         try {
             # Ask for Admin permission
@@ -53,8 +630,8 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
         try { $dlWindow.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render) } catch {}
         
         try {
-            $ProgressPreference = 'SilentlyContinue' # Hides the raw console download bar to speed up Invoke-WebRequest
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $ProgressPreference = 'SilentlyContinue'
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
             
             $bundlePath = Join-Path $env:TEMP "winget.msixbundle"
             
@@ -63,7 +640,7 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
             
             # Install the Appx Package
             Add-AppxPackage -Path $bundlePath
-            Remove-Item $bundlePath -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $bundlePath -ErrorAction SilentlyContinue
             
             $dlWindow.Close()
             [System.Windows.MessageBox]::Show("Winget was installed successfully! Starting WinToolsUI...", "Success", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information)
@@ -77,7 +654,9 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
         $script:WingetMissing = $true
     }
 }
-# ----------------------------------------------------
+#endregion
+
+#region WPF XAML Definition
 
 # 1. Define the UI layout using XAML
 [xml]$xaml = @"
@@ -948,9 +1527,15 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
 </Window>
 "@
 
+#endregion
+
+#region UI Initialization & Element Binding
+
 # 2. Load the XAML into PowerShell
 $reader = (New-Object System.Xml.XmlNodeReader $xaml)
 $Window = [Windows.Markup.XamlReader]::Load($reader)
+
+$script:OptimizeRegistryMap = Get-OptimizeRegistryMap
 
 # Map XAML elements to PowerShell variables
 $MainTabs = $Window.FindName("MainTabs")
@@ -1141,8 +1726,17 @@ $BtnPrivacyStandard.Add_Click({
 })
 
 $BtnPrivacyMaximal.Add_Click({
-    foreach ($chk in $AllPrivacyChecks) { $chk.IsChecked = $true }
-    $StatusText.Text = "Maximal privacy template selected. Click 'Apply Optimizations' to save."
+    $warnMsg = "The Maximal privacy template will also select security and hardware-impacting options:`n`n" +
+               "- Disable SmartScreen Filter (reduces phishing/malware protection)`n" +
+               "- Disable Windows Defender Telemetry (MAPS/Spynet)`n" +
+               "- Prevent BitLocker Auto-Encryption`n" +
+               "- Deny apps access to Camera and Microphone`n`n" +
+               "Select all Maximal privacy options?"
+    $res = [System.Windows.MessageBox]::Show($warnMsg, "Confirm Maximal Privacy Template", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
+    if ($res -eq 'Yes') {
+        foreach ($chk in $AllPrivacyChecks) { $chk.IsChecked = $true }
+        $StatusText.Text = "Maximal privacy template selected. Click 'Apply Optimizations' to save."
+    }
 })
 
 # --- Apply Admin Status to UI ---
@@ -1225,6 +1819,7 @@ $UninstallBtn = $Window.FindName("UninstallBtn")
 $UpdateBtn = $Window.FindName("UpdateBtn")
 $UpdateAllBtn = $Window.FindName("UpdateAllBtn")
 $SearchInstalledBox = $Window.FindName("SearchInstalledBox")
+$InstalledTabs = $Window.FindName("InstalledTabs")
 $InstalledGrid = $Window.FindName("InstalledGrid")
 $InstalledMenuDetails = $Window.FindName("InstalledMenuDetails")
 $InstalledMenuCopyId = $Window.FindName("InstalledMenuCopyId")
@@ -1285,105 +1880,118 @@ foreach ($chk in $TemplateCheckboxes) {
     })
 }
 
+#endregion
+
+#region Background Runspace Engine
+
 # 3. Setup the Background Runspace (The Backend Engine)
 $syncHash = [hashtable]::Synchronized(@{})
 $syncHash.LogQueue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
 $syncHash.AppPath = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { $PWD.Path }
 $syncHash.IsOnline = $null
+$syncHash.StopPoller = $false
 
-$runspace = [runspacefactory]::CreateRunspace()
-$runspace.Open()
-$runspace.SessionStateProxy.SetVariable("syncHash", $syncHash)
+function New-WorkerRunspace {
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $sharedFunctions = @(
+        'Format-WingetLogLine',
+        'ConvertFrom-WingetOutput',
+        'ConvertFrom-ChocoOutput',
+        'ConvertFrom-ChocoOutdated',
+        'Split-CommandLine',
+        'Get-OptimizeRegistryMap'
+    )
+    foreach ($fnName in $sharedFunctions) {
+        $fnItem = Get-Item "Function:\$fnName" -ErrorAction SilentlyContinue
+        if ($fnItem) {
+            $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($fnName, $fnItem.Definition)))
+        }
+    }
+    $rs = [runspacefactory]::CreateRunspace($iss)
+    $rs.Open()
+    $rs.SessionStateProxy.SetVariable("syncHash", $syncHash)
+    return $rs
+}
 
+$script:runspace = New-WorkerRunspace
 $script:psInstance = $null
 $script:asyncResult = $null
 $script:IsJobRunning = $false
+$script:WasJobStopped = $false
 $script:AllInstalledApps = $null
 
 # 4. Define the Universal Background Job
 $bgJobBlock = {
     param($Action, $Query, $Id, $Hash, $IsAdmin, $CreateRestore, $Manager)
-    
-    $ProgressPreference = 'SilentlyContinue' # Hide default PS progress bar
-    # Force PowerShell to read external Winget output using UTF-8 to prevent 'ΓÇª' encoding issues
+
+    $ProgressPreference = 'SilentlyContinue'
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
     $OutputEncoding = [System.Text.Encoding]::UTF8
-    
-    # --- Safe logger to filter out progress percentage spam ---
+
     function Write-FilteredLog {
         param($raw)
-        $str = $raw.ToString()
-        
-        # 1. Strip ANSI escape sequences
-        $str = $str -replace "\x1B\[[0-9;]*[a-zA-Z]", ""
-        
-        # 2. Extract Percentage and convert to a clean, single-line UI element
-        if ($str -match '(?<pct>\d{1,3})(?:\.\d+)?\s*%') {
-            $pct = [int]$matches['pct']
-            $Hash.Progress = $pct
-            
-            # Format a clean progress bar string
-            $barCount = [math]::Floor($pct / 5)
-            if ($barCount -gt 20) { $barCount = 20 }
-            if ($barCount -lt 0) { $barCount = 0 }
-            
-            # Safely generate blocks using Unicode to prevent encoding parser errors
-            $bars = ([char]0x2588).ToString() * $barCount
-            $spaces = ([char]0x2592).ToString() * (20 - $barCount)
-            
-            # Send with a special [PROGRESS] tag so the UI knows to overwrite the line
-            $Hash.LogQueue.Enqueue("[PROGRESS] Progress: [$bars$spaces] $pct%")
-            return 
+        $res = Format-WingetLogLine -RawLine $raw
+        if ($res.Skip) { return }
+        if ($res.IsProgress -and $null -ne $res.Progress) {
+            $Hash.Progress = $res.Progress
         }
-
-        # 2.5 Catch Winget's raw MB/MB download output (Calculates percentage dynamically)
-        if ($str -match '(?<curr>\d+(?:\.\d+)?)\s*[A-Z]B\s*/\s*(?<tot>\d+(?:\.\d+)?)\s*[A-Z]B') {
-            try {
-                $c = [double]$matches['curr']
-                $t = [double]$matches['tot']
-                if ($t -gt 0) {
-                    $pct = [int][math]::Round(($c / $t) * 100)
-                    $Hash.Progress = $pct
-                    
-                    $barCount = [math]::Floor($pct / 5)
-                    if ($barCount -gt 20) { $barCount = 20 }
-                    if ($barCount -lt 0) { $barCount = 0 }
-                    
-                    # Safely generate blocks using Unicode to prevent encoding parser errors
-                    $bars = ([char]0x2588).ToString() * $barCount
-                    $spaces = ([char]0x2592).ToString() * (20 - $barCount)
-                    
-                    $Hash.LogQueue.Enqueue("[PROGRESS] Downloading: [$bars$spaces] $pct% ($c / $t)")
-                }
-            } catch {}
-            return
-        }
-
-        # 3. Strip Control Characters (Backspaces, Carriage Returns)
-        $str = $str -replace "[\b\r]", ""
-        $str = $str.Trim()
-        
-        if ([string]::IsNullOrWhiteSpace($str)) { return }
-        
-        # 4. Ignore isolated spinner characters and stray raw blocks
-        if ($str -in @('\', '|', '/', '-')) { return }
-        
-        # Safely match block characters using regex Unicode escapes
-        if ($str -match '[\u2588\u2591\u2592\u2593]') { return }
-        
-        $Hash.LogQueue.Enqueue($str)
+        $Hash.LogQueue.Enqueue($res.Text)
     }
-    
+
+    function Invoke-RegCommand {
+        param([string]$Arguments)
+        $procInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $procInfo.FileName = "reg.exe"
+        $procInfo.Arguments = $Arguments
+        $procInfo.RedirectStandardOutput = $true
+        $procInfo.RedirectStandardError = $true
+        $procInfo.UseShellExecute = $false
+        $procInfo.CreateNoWindow = $true
+
+        $process = [System.Diagnostics.Process]::Start($procInfo)
+        # Read streams asynchronously BEFORE WaitForExit to prevent pipe buffer deadlocks
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $stdout = $stdoutTask.Result
+        $stderr = $stderrTask.Result
+        $exitCode = $process.ExitCode
+        $process.Dispose()
+        return [PSCustomObject]@{ ExitCode = $exitCode; StdOut = $stdout.Trim(); StdErr = $stderr.Trim() }
+    }
+
+    function Install-ChocolateySafe {
+        $tempScript = Join-Path $env:TEMP ("choco-install-" + [guid]::NewGuid().ToString("N") + ".ps1")
+        try {
+            Set-ExecutionPolicy Bypass -Scope Process -Force
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+            Invoke-WebRequest -Uri "https://community.chocolatey.org/install.ps1" -OutFile $tempScript -UseBasicParsing -ErrorAction Stop
+            & $tempScript 2>&1 | Out-String -Stream | ForEach-Object { Write-FilteredLog $_ }
+            $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+            return $true
+        } finally {
+            if (Test-Path -LiteralPath $tempScript) { Remove-Item -LiteralPath $tempScript -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    function Get-ChocoListArgs {
+        try {
+            $verRaw = (& choco --version 2>$null | Select-Object -First 1)
+            if ($verRaw -match '^(\d+)\.') {
+                if ([int]$matches[1] -ge 2) { return @("list", "-r") }
+            }
+        } catch {}
+        return @("list", "-l", "-r")
+    }
+
     # Helper to create restore points and bypass the Windows 24-hour limit
     function New-BypassRestorePoint($Desc) {
         try {
             Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
-            
-            # Bypass the Windows 1-per-24-hours limit
             $srKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore"
             if (-not (Test-Path $srKey)) { New-Item -Path $srKey -Force -ErrorAction SilentlyContinue | Out-Null }
             Set-ItemProperty -Path $srKey -Name "SystemRestorePointCreationFrequency" -Value 0 -Type DWord -ErrorAction SilentlyContinue
-            
+
             Checkpoint-Computer -Description $Desc -RestorePointType "MODIFY_SETTINGS" -ErrorAction Stop
             $Hash.LogQueue.Enqueue("System Restore Point created successfully.")
             return $true
@@ -1391,132 +1999,6 @@ $bgJobBlock = {
             $Hash.LogQueue.Enqueue("Warning: Failed to create restore point ($($_.Exception.Message)).")
             return $false
         }
-    }
-
-    # Internal parser for tabular winget output
-    function ConvertFrom-WingetOutput($raw) {
-        $parsed = @()
-        
-        # 1. Find the header line and dashes line
-        $headerIdx = -1
-        for ($i = 0; $i -lt $raw.Count; $i++) {
-            if ($raw[$i] -match "^---+") {
-                $headerIdx = $i - 1
-                break
-            }
-        }
-        
-        if ($headerIdx -lt 0) { return $parsed }
-        
-        $headerLine = $raw[$headerIdx]
-        
-        # 2. Find column start indices using word boundaries (\S+ matches any contiguous word)
-        $colIndices = @()
-        $headerMatches = [regex]::Matches($headerLine, '\S+')
-        foreach ($m in $headerMatches) {
-            $colIndices += $m.Index
-        }
-        
-        if ($colIndices.Count -eq 0) { return $parsed }
-        
-        # 3. Parse data lines using strict fixed-width indexing
-        for ($i = $headerIdx + 2; $i -lt $raw.Count; $i++) {
-            $line = $raw[$i]
-            if ([string]::IsNullOrWhiteSpace($line)) { continue }
-            if ($line -match "^[0-9]+ upgrades available") { continue }
-            
-            $cols = @()
-            for ($c = 0; $c -lt $colIndices.Count; $c++) {
-                $start = $colIndices[$c]
-                if ($start -ge $line.Length) {
-                    $cols += ""
-                } else {
-                    $len = if ($c -eq $colIndices.Count - 1) { $line.Length - $start } else { $colIndices[$c+1] - $start }
-                    if ($start + $len -gt $line.Length) { $len = $line.Length - $start }
-                    
-                    $val = $line.Substring($start, $len).Trim()
-                    
-                    # Strip the ugly ellipsis and OEM encoding artifacts safely using Regex Unicode Hex
-                    $val = $val -replace '(\u0393\u00C7\u00AA)+$', '' # Removes OEM ellipsis artifact
-                    $val = $val -replace '(\u0393\u00C7\u00F6)+$', '' # Removes OEM dash artifact
-                    $val = $val -replace '\u2026+$', ''             # Removes standard ellipsis
-                    
-                    $cols += $val.Trim()
-                }
-            }
-            
-            if ($cols.Count -ge 3) {
-                $name = $cols[0]
-                $id = $cols[1]
-                $version = $cols[2]
-                $extra = ""
-                $source = ""
-                $hasUpdate = $false
-                
-                # Assign Extra (Available) and Source dynamically based on the parsed headers
-                if ($cols.Count -ge 5) {
-                    $extra = $cols[3]
-                    $source = $cols[4]
-                    if (-not [string]::IsNullOrWhiteSpace($extra) -and $extra -ne "Unknown" -and $extra -notmatch "^<") {
-                        $hasUpdate = $true
-                    }
-                } elseif ($cols.Count -eq 4) {
-                    $source = $cols[3]
-                }
-
-                $parsed += [PSCustomObject]@{
-                    Name      = $name
-                    Id        = $id
-                    Version   = $version
-                    Extra     = $extra
-                    Source    = $source
-                    HasUpdate = $hasUpdate
-                    Manager   = "Winget"
-                    IsSelected = $false
-                }
-            }
-        }
-        return $parsed
-    }
-    
-    # Parser for Chocolatey output
-    function ConvertFrom-ChocoOutput($raw) {
-        $parsed = @()
-        foreach ($line in $raw) {
-            if ([string]::IsNullOrWhiteSpace($line)) { continue }
-            # choco list -l -r output: name|version
-            # choco search -r output: name|version|...
-            $parts = $line -split '\|'
-            if ($parts.Count -ge 2) {
-                $parsed += [PSCustomObject]@{
-                    Name      = $parts[0]
-                    Id        = $parts[0]
-                    Version   = $parts[1]
-                    Extra     = ""
-                    Source    = "chocolatey"
-                    HasUpdate = $false
-                    Manager   = "Chocolatey"
-                    IsSelected = $false
-                }
-            }
-        }
-        return $parsed
-    }
-    
-    # Parser for Chocolatey Outdated
-    function ConvertFrom-ChocoOutdated($raw) {
-        # choco outdated -r output: Name|Current Version|Available Version|Pinned
-        $updates = @{}
-        foreach ($line in $raw) {
-            if ([string]::IsNullOrWhiteSpace($line)) { continue }
-            if ($line -notmatch '\|') { continue } # Ignore non-tabular lines (banners/warnings)
-            $parts = $line -split '\|'
-            if ($parts.Count -ge 3) {
-                # Trim whitespace to handle non-semantic or padded version strings safely
-                $updates[$parts[0].Trim()] = $parts[2].Trim()
-            }
-        }
-        return $updates
     }
 
     try {
@@ -1570,22 +2052,21 @@ $bgJobBlock = {
                 
                 # 1. Fetch Chocolatey Packages (if available)
                 if (Get-Command choco -ErrorAction SilentlyContinue) {
-                    $Hash.LogQueue.Enqueue(">>> Executing: choco list -l")
-                    $rawChoco = @()
-                    & choco list -l -r 2>&1 | ForEach-Object {
-                        $line = $_.ToString()
-                        $rawChoco += $line
+                    $chocoListArgs = Get-ChocoListArgs
+                    $Hash.LogQueue.Enqueue(">>> Executing: choco $($chocoListArgs -join ' ')")
+                    $rawChoco = [System.Collections.Generic.List[string]]::new()
+                    & choco @chocoListArgs 2>&1 | ForEach-Object {
+                        $rawChoco.Add($_.ToString())
                     }
                     $parsedChoco = ConvertFrom-ChocoOutput $rawChoco
-                    
+
                     $Hash.LogQueue.Enqueue(">>> Checking for outdated packages...")
-                    $rawOutdated = @()
+                    $rawOutdated = [System.Collections.Generic.List[string]]::new()
                     & choco outdated -r 2>&1 | ForEach-Object {
-                        $line = $_.ToString()
-                        $rawOutdated += $line
+                        $rawOutdated.Add($_.ToString())
                     }
                     $updates = ConvertFrom-ChocoOutdated $rawOutdated
-                    
+
                     # Merge updates
                     foreach ($p in $parsedChoco) {
                         if ($updates.ContainsKey($p.Id)) {
@@ -1595,20 +2076,19 @@ $bgJobBlock = {
                     }
                     $combinedResults += $parsedChoco
                 }
-                
+
                 # 2. Fetch Winget Packages (or Fallback to Native)
                 if (Get-Command winget -ErrorAction SilentlyContinue) {
-                    $rawWinget = @()
+                    $rawWinget = [System.Collections.Generic.List[string]]::new()
                     $Hash.LogQueue.Enqueue(">>> Executing: winget list")
                     $wingetArgs = @("list", "--accept-source-agreements", "--disable-interactivity")
                     & winget @wingetArgs 2>&1 | ForEach-Object {
                         $line = $_.ToString()
                         Write-FilteredLog $line
-                        $rawWinget += $line
+                        $rawWinget.Add($line)
                     }
                     $parsedWinget = ConvertFrom-WingetOutput $rawWinget
-                    
-                    # Add Winget packages (filtering out duplicates that claim to be from chocolatey source to avoid double listing)
+
                     foreach ($p in $parsedWinget) {
                         if ($p.Source -ne 'chocolatey') {
                             $combinedResults += $p
@@ -1616,56 +2096,55 @@ $bgJobBlock = {
                     }
                 } else {
                     $Hash.LogQueue.Enqueue(">>> Winget not found. Loading installed apps natively via Registry & Appx...")
-                    
-                    # Native Fallback 1: Desktop Apps via Registry
+
                     $regPaths = @(
                         "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
                         "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
                         "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
                     )
-                    
-                    $nativeApps = @()
+
+                    $nativeApps = [System.Collections.Generic.List[psobject]]::new()
                     foreach ($path in $regPaths) {
                         Get-ItemProperty $path -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_.DisplayName) } | ForEach-Object {
                             $uString = if ($_.QuietUninstallString) { $_.QuietUninstallString } else { $_.UninstallString }
                             if (-not [string]::IsNullOrWhiteSpace($uString)) {
-                                $nativeApps += [PSCustomObject]@{
-                                    Name      = $_.DisplayName
-                                    Id        = $uString # We store the uninstall command in the ID field to use it later
-                                    Version   = if ($_.DisplayVersion) { $_.DisplayVersion } else { "Unknown" }
-                                    Extra     = ""
-                                    Source    = "Registry (Native)"
-                                    HasUpdate = $false
-                                    Manager   = "Native"
-                                    IsSelected = $false
-                                }
+                                $nativeApps.Add([PSCustomObject]@{
+                                    Name             = $_.DisplayName
+                                    Id               = $_.PSChildName
+                                    Version          = if ($_.DisplayVersion) { $_.DisplayVersion } else { "Unknown" }
+                                    Extra            = ""
+                                    Source           = "Registry (Native)"
+                                    HasUpdate        = $false
+                                    Manager          = "Native"
+                                    UninstallCommand = $uString
+                                    IsSelected       = $false
+                                })
                             }
                         }
                     }
-                    # Deduplicate native registry apps by Name to prevent visual clutter
                     $combinedResults += @($nativeApps | Group-Object Name | ForEach-Object { $_.Group[0] })
-                    
-                    # Native Fallback 2: Store Apps via AppxPackage
+
                     if ($IsAdmin) {
                         $appxPackages = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue
                     } else {
                         $appxPackages = Get-AppxPackage -ErrorAction SilentlyContinue
                     }
-                    
+
                     $appxPackages | Where-Object { $_.IsFramework -eq $false -and $_.NonRemovable -eq $false } | ForEach-Object {
                         $combinedResults += [PSCustomObject]@{
-                            Name      = $_.Name
-                            Id        = $_.PackageFullName
-                            Version   = $_.Version
-                            Extra     = ""
-                            Source    = "Appx (Native)"
-                            HasUpdate = $false
-                            Manager   = "NativeAppx"
-                            IsSelected = $false
+                            Name             = $_.Name
+                            Id               = $_.PackageFullName
+                            Version          = $_.Version
+                            Extra            = ""
+                            Source           = "Appx (Native)"
+                            HasUpdate        = $false
+                            Manager          = "NativeAppx"
+                            UninstallCommand = $null
+                            IsSelected       = $false
                         }
                     }
                 }
-                
+
                 $Hash.Result = $combinedResults
             }
             'Install' {
@@ -1683,17 +2162,9 @@ $bgJobBlock = {
 
                 if ($needsChoco -and -not (Get-Command choco -ErrorAction SilentlyContinue)) {
                     $Hash.LogQueue.Enqueue("`r`n>>> Chocolatey is required for queued packages but is not installed.")
-                    $Hash.LogQueue.Enqueue(">>> Auto-installing Chocolatey Package Manager first...")
+                    $Hash.LogQueue.Enqueue(">>> Installing Chocolatey Package Manager first...")
                     try {
-                        Set-ExecutionPolicy Bypass -Scope Process -Force
-                        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
-                        $installCmd = "iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))"
-                        
-                        Invoke-Expression $installCmd | Out-String -Stream | ForEach-Object { Write-FilteredLog $_ }
-                        
-                        # Refresh environment path so the 'choco' command is immediately available to this background runspace
-                        $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-                        
+                        Install-ChocolateySafe | Out-Null
                         $Hash.LogQueue.Enqueue("[+] Chocolatey installed successfully. Continuing with package queue...")
                     } catch {
                         $Hash.LogQueue.Enqueue("[-] Failed to install Chocolatey: $($_.Exception.Message)")
@@ -1703,7 +2174,7 @@ $bgJobBlock = {
 
                 foreach ($item in @($Id)) {
                     if ($item -is [string]) { $targetId = $item; $mgr = $Manager } else { $targetId = $item.Id; $mgr = $item.Manager }
-                    
+
                     if ($mgr -eq 'Chocolatey') {
                         $Hash.LogQueue.Enqueue("`r`n>>> Executing: choco install $targetId")
                         & choco install $targetId -y 2>&1 | ForEach-Object { Write-FilteredLog $_ }
@@ -1711,7 +2182,7 @@ $bgJobBlock = {
                         $Hash.LogQueue.Enqueue("`r`n>>> Executing: winget install $targetId")
                         $wingetArgs = @("install", "--id", $targetId, "--exact", "--accept-source-agreements", "--accept-package-agreements", "--silent", "--disable-interactivity")
                         if ($IsAdmin) { $wingetArgs += "--scope"; $wingetArgs += "machine" }
-                        
+
                         & winget @wingetArgs 2>&1 | ForEach-Object { Write-FilteredLog $_ }
                     }
                 }
@@ -1723,24 +2194,38 @@ $bgJobBlock = {
                     New-BypassRestorePoint -Desc "WinToolsUI Uninstall" | Out-Null
                 }
                 foreach ($item in @($Id)) {
-                    if ($item -is [string]) { $targetId = $item; $mgr = $Manager } else { $targetId = $item.Id; $mgr = $item.Manager }
-                    
+                    if ($item -is [string]) {
+                        $targetId = $item; $mgr = $Manager; $uCmd = $item
+                    } else {
+                        $targetId = $item.Id; $mgr = $item.Manager
+                        $uCmd = if ($item.PSObject.Properties['UninstallCommand'] -and $item.UninstallCommand) { $item.UninstallCommand } else { $item.Id }
+                    }
+
                     if ($mgr -eq 'Chocolatey') {
                         $Hash.LogQueue.Enqueue("`r`n>>> Executing: choco uninstall $targetId")
                         & choco uninstall $targetId -y 2>&1 | ForEach-Object { Write-FilteredLog $_ }
                     } elseif ($mgr -eq 'Native') {
                         $Hash.LogQueue.Enqueue("`r`n>>> Executing Native Uninstaller...")
-                        $Hash.LogQueue.Enqueue("Command: $targetId")
+                        $Hash.LogQueue.Enqueue("Command: $uCmd")
                         try {
-                            Start-Process cmd.exe -ArgumentList "/c", "$targetId" -Wait -WindowStyle Hidden -ErrorAction Stop
-                            $Hash.LogQueue.Enqueue("Uninstall triggered successfully. (Note: Some installers may pop up in the background).")
+                            $parsedCmd = Split-CommandLine -CommandLine $uCmd
+                            if ($parsedCmd -and (Test-Path -LiteralPath $parsedCmd.FilePath -ErrorAction SilentlyContinue)) {
+                                if ([string]::IsNullOrWhiteSpace($parsedCmd.Arguments)) {
+                                    Start-Process -FilePath $parsedCmd.FilePath -Wait -ErrorAction Stop
+                                } else {
+                                    Start-Process -FilePath $parsedCmd.FilePath -ArgumentList $parsedCmd.Arguments -Wait -ErrorAction Stop
+                                }
+                            } else {
+                                Start-Process cmd.exe -ArgumentList "/c", "`"$uCmd`"" -Wait -WindowStyle Hidden -ErrorAction Stop
+                            }
+                            $Hash.LogQueue.Enqueue("Uninstall triggered successfully.")
                         } catch {
                             $Hash.LogQueue.Enqueue("Error triggering uninstall: $($_.Exception.Message)")
                         }
                     } elseif ($mgr -eq 'NativeAppx') {
                         $Hash.LogQueue.Enqueue("`r`n>>> Removing Appx Package: $targetId")
                         try {
-                            if ($IsAdmin) { Remove-AppxPackage -Package $targetId -AllUsers -ErrorAction Stop } 
+                            if ($IsAdmin) { Remove-AppxPackage -Package $targetId -AllUsers -ErrorAction Stop }
                             else { Remove-AppxPackage -Package $targetId -ErrorAction Stop }
                             $Hash.LogQueue.Enqueue("Appx Package removed successfully.")
                         } catch {
@@ -1774,23 +2259,25 @@ $bgJobBlock = {
                 $Hash.Result = "Success"
             }
             'ShowDetails' {
-                if ($Manager -eq 'Chocolatey') {
+                if ($Manager -in @('Native', 'NativeAppx')) {
+                    $Hash.Result = "Detailed manifest lookup is only available for Winget and Chocolatey packages.`r`n`r`nManager: $Manager`r`nID: $Id"
+                } elseif ($Manager -eq 'Chocolatey') {
                     $Hash.LogQueue.Enqueue(">>> Executing: choco info $Id")
-                    $raw = @()
+                    $raw = [System.Collections.Generic.List[string]]::new()
                     & choco info $Id 2>&1 | ForEach-Object {
                         $line = $_.ToString()
-                        $raw += $line
+                        $raw.Add($line)
                         Write-FilteredLog $line
                     }
                     $Hash.Result = $raw -join "`r`n"
                 } else {
-                    $raw = @()
+                    $raw = [System.Collections.Generic.List[string]]::new()
                     $Hash.LogQueue.Enqueue(">>> Executing: winget show $Id")
                     $wingetArgs = @("show", "--id", $Id, "--exact", "--accept-source-agreements", "--disable-interactivity")
                     & winget @wingetArgs 2>&1 | ForEach-Object {
                         $line = $_.ToString()
                         Write-FilteredLog $line
-                        $raw += $line
+                        $raw.Add($line)
                     }
                     $Hash.Result = $raw -join "`r`n"
                 }
@@ -1813,8 +2300,13 @@ $bgJobBlock = {
                 }
                 
                 $Hash.LogQueue.Enqueue(">>> Renaming SoftwareDistribution and catroot2 folders...")
-                Rename-Item -Path "$env:windir\SoftwareDistribution" -NewName "SoftwareDistribution.old" -ErrorAction SilentlyContinue
-                Rename-Item -Path "$env:windir\System32\catroot2" -NewName "catroot2.old" -ErrorAction SilentlyContinue
+                $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+                if (Test-Path -LiteralPath "$env:windir\SoftwareDistribution") {
+                    Rename-Item -LiteralPath "$env:windir\SoftwareDistribution" -NewName "SoftwareDistribution.old.$stamp" -ErrorAction SilentlyContinue
+                }
+                if (Test-Path -LiteralPath "$env:windir\System32\catroot2") {
+                    Rename-Item -LiteralPath "$env:windir\System32\catroot2" -NewName "catroot2.old.$stamp" -ErrorAction SilentlyContinue
+                }
                 
                 $Hash.LogQueue.Enqueue(">>> Restarting Windows Update Services...")
                 foreach ($svc in $services) {
@@ -1848,10 +2340,11 @@ $bgJobBlock = {
                 try {
                     Enable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -All -NoRestart -ErrorAction Stop | Out-Null
                     $Hash.LogQueue.Enqueue("Successfully enabled SMBv1. A system restart may be required.")
+                    $Hash.Result = "Success"
                 } catch {
                     $Hash.LogQueue.Enqueue("Error enabling SMBv1: $($_.Exception.Message)")
+                    $Hash.Result = "Error: $($_.Exception.Message)"
                 }
-                $Hash.Result = "Success"
             }
             'UtilDisableSMB' {
                 $Hash.LogQueue.Enqueue(">>> Disabling SMBv1 Protocol...")
@@ -1867,12 +2360,14 @@ $bgJobBlock = {
             'UtilFileSharing' {
                 $Hash.LogQueue.Enqueue(">>> Enabling File and Printer Sharing rules...")
                 try {
-                    # Enable the display group (this handles both inbound and outbound rules in the group)
-                    Enable-NetFirewallRule -DisplayGroup "File and Printer Sharing" -ErrorAction Stop | Out-Null
-                    
-                    # Update scope to Any IP for all network profiles
-                    Set-NetFirewallRule -DisplayGroup "File and Printer Sharing" -Profile Any -LocalAddress Any -RemoteAddress Any -ErrorAction Stop | Out-Null
-                    
+                    $rules = Get-NetFirewallRule -Group "@FirewallAPI.dll,-28502" -ErrorAction SilentlyContinue
+                    if ($rules) {
+                        $rules | Enable-NetFirewallRule -ErrorAction Stop | Out-Null
+                        $rules | Set-NetFirewallRule -Profile Any -LocalAddress Any -RemoteAddress Any -ErrorAction Stop | Out-Null
+                    } else {
+                        Enable-NetFirewallRule -DisplayGroup "File and Printer Sharing" -ErrorAction Stop | Out-Null
+                        Set-NetFirewallRule -DisplayGroup "File and Printer Sharing" -Profile Any -LocalAddress Any -RemoteAddress Any -ErrorAction Stop | Out-Null
+                    }
                     $Hash.LogQueue.Enqueue("Successfully enabled 'File and Printer Sharing' for all profiles (Public, Private, Domain).")
                     $Hash.LogQueue.Enqueue("Scope successfully expanded to Any IP Address (Inbound & Outbound).")
                     $Hash.Result = "Success"
@@ -1886,7 +2381,12 @@ $bgJobBlock = {
             'UtilDisableFileSharing' {
                 $Hash.LogQueue.Enqueue(">>> Disabling File and Printer Sharing rules...")
                 try {
-                    Disable-NetFirewallRule -DisplayGroup "File and Printer Sharing" -ErrorAction Stop | Out-Null
+                    $rules = Get-NetFirewallRule -Group "@FirewallAPI.dll,-28502" -ErrorAction SilentlyContinue
+                    if ($rules) {
+                        $rules | Disable-NetFirewallRule -ErrorAction Stop | Out-Null
+                    } else {
+                        Disable-NetFirewallRule -DisplayGroup "File and Printer Sharing" -ErrorAction Stop | Out-Null
+                    }
                     $Hash.LogQueue.Enqueue("Successfully disabled 'File and Printer Sharing' for all profiles.")
                     $Hash.Result = "Success"
                 } catch {
@@ -1904,15 +2404,8 @@ $bgJobBlock = {
             'UtilInstallChoco' {
                 $Hash.LogQueue.Enqueue(">>> Installing Chocolatey Package Manager...")
                 try {
-                    # Standard Chocolatey Install Script (Official Method)
-                    Set-ExecutionPolicy Bypass -Scope Process -Force
-                    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
-                    $installCmd = "iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))"
-                    
-                    Invoke-Expression $installCmd | Out-String -Stream | ForEach-Object { Write-FilteredLog $_ }
-                    
-                    $Hash.LogQueue.Enqueue(">>> Installation command executed.")
-                    $Hash.LogQueue.Enqueue("Note: You may need to restart the application or computer for 'choco' to appear in path.")
+                    Install-ChocolateySafe | Out-Null
+                    $Hash.LogQueue.Enqueue(">>> Chocolatey installed and session PATH refreshed.")
                     $Hash.Result = "Success"
                 } catch {
                     $Hash.LogQueue.Enqueue("Error installing Chocolatey: $($_.Exception.Message)")
@@ -1930,15 +2423,19 @@ $bgJobBlock = {
                 }
             }
             'UtilDiskCleanup' {
-                $Hash.LogQueue.Enqueue(">>> Emptying Windows System Temp Folder...")
-                Remove-Item -Path "$env:windir\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
-                
-                $Hash.LogQueue.Enqueue(">>> Emptying User Local Temp Folder...")
-                Remove-Item -Path "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
-                
+                if (-not [string]::IsNullOrWhiteSpace($env:windir) -and (Test-Path -LiteralPath "$env:windir\Temp")) {
+                    $Hash.LogQueue.Enqueue(">>> Emptying Windows System Temp Folder...")
+                    Remove-Item -Path "$env:windir\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
+                }
+
+                if (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and (Test-Path -LiteralPath $env:TEMP)) {
+                    $Hash.LogQueue.Enqueue(">>> Emptying User Local Temp Folder...")
+                    Remove-Item -Path "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
+                }
+
                 $Hash.LogQueue.Enqueue(">>> Emptying Recycle Bin...")
                 Clear-RecycleBin -Force -ErrorAction SilentlyContinue
-                
+
                 $Hash.LogQueue.Enqueue("Disk cleanup completed.")
                 $Hash.Result = "Success"
             }
@@ -2087,7 +2584,7 @@ $bgJobBlock = {
                     $DownloadUrl = "https://www.glenn.delahoy.com/downloads/sdio/SDIO.zip"
                     
                     try {
-                        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
                         Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath -UseBasicParsing
                         
                         $Hash.LogQueue.Enqueue(">>> Extracting SDIO to dedicated folder...")
@@ -2125,63 +2622,39 @@ $bgJobBlock = {
             'UtilExportODBC' {
                 $folder = $Query
                 $Hash.LogQueue.Enqueue(">>> Exporting ODBC Data Sources to: $folder")
-                
+
                 $exports = @(
                     @{ Name = "System_64bit"; Path = "HKLM\SOFTWARE\ODBC\ODBC.INI" },
                     @{ Name = "System_32bit"; Path = "HKLM\SOFTWARE\WOW6432Node\ODBC\ODBC.INI" },
                     @{ Name = "User"; Path = "HKCU\Software\ODBC\ODBC.INI" }
                 )
-                
+
                 $successCount = 0
                 foreach ($exp in $exports) {
                     $file = Join-Path $folder "ODBC_Backup_$($exp.Name).reg"
                     $Hash.LogQueue.Enqueue("-> Exporting $($exp.Name) to $file...")
-                    
-                    # Run reg.exe to export safely
-                    $procInfo = New-Object System.Diagnostics.ProcessStartInfo
-                    $procInfo.FileName = "reg.exe"
-                    $procInfo.Arguments = "export `"$($exp.Path)`" `"$file`" /y"
-                    $procInfo.RedirectStandardOutput = $true
-                    $procInfo.RedirectStandardError = $true
-                    $procInfo.UseShellExecute = $false
-                    $procInfo.CreateNoWindow = $true
-                    
-                    $process = [System.Diagnostics.Process]::Start($procInfo)
-                    $process.WaitForExit()
-                    
-                    if ($process.ExitCode -eq 0) {
+
+                    $regRes = Invoke-RegCommand -Arguments "export `"$($exp.Path)`" `"$file`" /y"
+                    if ($regRes.ExitCode -eq 0) {
                         $Hash.LogQueue.Enqueue("   [OK] Exported successfully.")
                         $successCount++
                     } else {
-                        $err = $process.StandardError.ReadToEnd().Trim()
-                        $Hash.LogQueue.Enqueue("   [WARNING] Export failed or key does not exist (Code: $($process.ExitCode)). Details: $err")
+                        $Hash.LogQueue.Enqueue("   [WARNING] Export failed or key does not exist (Code: $($regRes.ExitCode)). Details: $($regRes.StdErr)")
                     }
                 }
                 $Hash.Result = "Success"
             }
             'UtilImportODBC' {
-                $files = $Query
+                $files = @($Query)
                 $Hash.LogQueue.Enqueue(">>> Importing ODBC Data Sources from $($files.Count) file(s)...")
-                
+
                 foreach ($file in $files) {
                     $Hash.LogQueue.Enqueue("-> Importing: $file")
-                    
-                    # Run reg.exe to import safely
-                    $procInfo = New-Object System.Diagnostics.ProcessStartInfo
-                    $procInfo.FileName = "reg.exe"
-                    $procInfo.Arguments = "import `"$file`""
-                    $procInfo.RedirectStandardOutput = $true
-                    $procInfo.RedirectStandardError = $true
-                    $procInfo.UseShellExecute = $false
-                    $procInfo.CreateNoWindow = $true
-                    
-                    $process = [System.Diagnostics.Process]::Start($procInfo)
-                    $process.WaitForExit()
-                    
-                    if ($process.ExitCode -eq 0) {
+                    $regRes = Invoke-RegCommand -Arguments "import `"$file`""
+                    if ($regRes.ExitCode -eq 0) {
                         $Hash.LogQueue.Enqueue("   [OK] Imported successfully.")
                     } else {
-                        $Hash.LogQueue.Enqueue("   [ERROR] Import failed. Ensure it is a valid .reg file.")
+                        $Hash.LogQueue.Enqueue("   [ERROR] Import failed (Code: $($regRes.ExitCode)). Details: $($regRes.StdErr)")
                     }
                 }
                 $Hash.Result = "Success"
@@ -2191,509 +2664,52 @@ $bgJobBlock = {
                     $Hash.LogQueue.Enqueue(">>> Creating System Restore Point before applying optimizations...")
                     New-BypassRestorePoint -Desc "WinToolsUI Optimizations" | Out-Null
                 }
-                
-                # Helper function for setting registry keys deeply
+
                 function Set-PrivacyRegKey($Path, $Name, $Value, $Type = "DWord") {
                     if (-not (Test-Path $Path)) { New-Item -Path $Path -Force -ErrorAction SilentlyContinue | Out-Null }
                     Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type $Type -ErrorAction SilentlyContinue
                 }
 
-                $cfg = $Query # Query holds our hashtable of checkbox states
+                $cfg = $Query
+                $optMap = Get-OptimizeRegistryMap
                 $Hash.LogQueue.Enqueue(">>> Applying Customizations, Privacy, and Performance settings...")
-                
-                # --- CUSTOMIZATION ---
-                $Hash.LogQueue.Enqueue(">>> Applying Theme & Customization settings...")
-                
-                if ($cfg.DarkSystem) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "SystemUsesLightTheme" 0 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "SystemUsesLightTheme" 1 }
-                
-                if ($cfg.DarkApps) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "AppsUseLightTheme" 0 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "AppsUseLightTheme" 1 }
-                
-                if ($cfg.DisableTransparency) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "EnableTransparency" 0 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "EnableTransparency" 1 }
-                
-                if ($cfg.TaskbarAccent) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "ColorPrevalence" 1 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "ColorPrevalence" 0 }
-                
-                if ($cfg.TitlebarAccent) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\DWM" "ColorPrevalence" 1 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\DWM" "ColorPrevalence" 0 }
 
-                $Hash.LogQueue.Enqueue(">>> Applying Taskbar settings...")
-                if ($cfg.TaskbarLeft) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarAl" 0 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarAl" 1 }
+                $lastCat = ""
+                foreach ($item in $optMap) {
+                    if ($item.Category -ne $lastCat) {
+                        $lastCat = $item.Category
+                        $Hash.LogQueue.Enqueue(">>> Applying $lastCat settings...")
+                    }
+                    $enabled = [bool]$cfg[$item.Key]
+                    if ($enabled) {
+                        $Hash.LogQueue.Enqueue("    -> $($item.Label)")
+                    }
 
-                if ($cfg.HideSearch) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode" 0 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode" 1 }
+                    if ($item.Mode -eq 'ClassicMenuKey') {
+                        $inproc = Join-Path $item.KeyPath "InprocServer32"
+                        if ($enabled) {
+                            if (-not (Test-Path $inproc)) { New-Item -Path $inproc -Force -ErrorAction SilentlyContinue | Out-Null }
+                            Set-ItemProperty -Path $inproc -Name "(default)" -Value "" -ErrorAction SilentlyContinue
+                        } else {
+                            if (Test-Path $item.KeyPath) { Remove-Item -Path $item.KeyPath -Recurse -Force -ErrorAction SilentlyContinue }
+                        }
+                        continue
+                    }
 
-                if ($cfg.HideTaskView) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowTaskViewButton" 0 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowTaskViewButton" 1 }
-
-                if ($cfg.HideChat) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarMn" 0 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarMn" 1 }
-                
-                $Hash.LogQueue.Enqueue(">>> Applying Start Menu settings...")
-                if ($cfg.StartMorePins) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_Layout" 1 }
-                else { try { Remove-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Start_Layout" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.StartHideRecentApps) { Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "HideRecentlyAddedApps" 1 }
-                else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" -Name "HideRecentlyAddedApps" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.StartHideMostUsed) { Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "ShowOrHideMostUsedApps" 1 }
-                else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" -Name "ShowOrHideMostUsedApps" -ErrorAction SilentlyContinue } catch {} }
-                
-                if ($cfg.StartHideRecentDocs) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackDocs" 0 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackDocs" 1 }
-                
-                $Hash.LogQueue.Enqueue(">>> Applying File Explorer settings...")
-                if ($cfg.ExpHidden) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Hidden" 1 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Hidden" 2 }
-
-                if ($cfg.ExpExt) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "HideFileExt" 0 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "HideFileExt" 1 }
-
-                if ($cfg.ExpThisPC) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "LaunchTo" 1 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "LaunchTo" 2 }
-
-                if ($cfg.ExpCompact) { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "UseCompactMode" 1 }
-                else { Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "UseCompactMode" 0 }
-
-                if ($cfg.ExpClassicMenu) {
-                    $keyPath = "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"
-                    if (-not (Test-Path $keyPath)) { New-Item -Path $keyPath -Force -ErrorAction SilentlyContinue | Out-Null }
-                    Set-ItemProperty -Path $keyPath -Name "(default)" -Value "" -ErrorAction SilentlyContinue
-                } else {
-                    $keyPath = "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"
-                    if (Test-Path $keyPath) { Remove-Item -Path $keyPath -Recurse -Force -ErrorAction SilentlyContinue }
+                    foreach ($entry in $item.Entries) {
+                        if ($enabled) {
+                            Set-PrivacyRegKey -Path $entry.Path -Name $entry.Name -Value $entry.On -Type $entry.Type
+                        } else {
+                            if ($null -eq $entry.Off) {
+                                try { Remove-ItemProperty -Path $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue } catch {}
+                            } else {
+                                Set-PrivacyRegKey -Path $entry.Path -Name $entry.Name -Value $entry.Off -Type $entry.Type
+                            }
+                        }
+                    }
                 }
 
                 $Hash.LogQueue.Enqueue("    -> Note: Taskbar and Explorer changes may require restarting Explorer or logging out to take full effect.")
-
-
-                # --- PRIVACY & ADS ---
-                $Hash.LogQueue.Enqueue(">>> Applying Privacy & Ads settings...")
-                # 1. Telemetry
-                if ($cfg.Telemetry) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Windows Telemetry (DiagTrack)")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" "AllowTelemetry" 0
-                    Set-PrivacyRegKey "HKLM:\SYSTEM\CurrentControlSet\Services\DiagTrack" "Start" 4
-                } else {
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" "AllowTelemetry" 3
-                    Set-PrivacyRegKey "HKLM:\SYSTEM\CurrentControlSet\Services\DiagTrack" "Start" 2
-                }
-
-                # 2. Activity History
-                if ($cfg.Activity) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Activity History")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" "EnableActivityFeed" 0
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" "PublishUserActivities" 0
-                } else {
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" "EnableActivityFeed" 1
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" "PublishUserActivities" 1
-                }
-
-                # 3. Tailored Experiences
-                if ($cfg.TailoredExp) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Tailored Experiences")
-                    Set-PrivacyRegKey "HKCU:\Software\Policies\Microsoft\Windows\CloudContent" "DisableTailoredExperiencesWithDiagnosticData" 1
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Software\Policies\Microsoft\Windows\CloudContent" "DisableTailoredExperiencesWithDiagnosticData" 0
-                }
-
-                # 4. Start Menu Ads
-                if ($cfg.StartAds) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Start Menu Suggested Apps")
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled" 0
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled" 1
-                }
-
-                # 5. Lock Screen Ads
-                if ($cfg.LockScreenAds) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Lock Screen Tips")
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338387Enabled" 0
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338387Enabled" 1
-                }
-
-                # 6. File Explorer Ads
-                if ($cfg.ExplorerAds) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling File Explorer Notifications")
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowSyncProviderNotifications" 0
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowSyncProviderNotifications" 1
-                }
-
-                # 7. Welcome Experience
-                if ($cfg.WelcomeExp) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Windows Welcome Experience")
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-310093Enabled" 0
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-310093Enabled" 1
-                }
-
-                # 8. Advertising ID
-                if ($cfg.AdId) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Advertising ID")
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" "Enabled" 0
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" "Enabled" 1
-                }
-
-                # 9. Consumer Features (Bloatware)
-                if ($cfg.Consumer) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Windows Consumer Features (Auto-Installs)")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent" "DisableWindowsConsumerFeatures" 1
-                } else {
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent" "DisableWindowsConsumerFeatures" 0
-                }
-                
-                # 10. Windows Error Reporting
-                if ($cfg.WER) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Windows Error Reporting (Crash Dumps)")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" "Disabled" 1
-                } else {
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" "Disabled" 0
-                }
-
-                # 11. Feedback Prompts
-                if ($cfg.Feedback) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Feedback Prompts")
-                    Set-PrivacyRegKey "HKCU:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" "DoNotShowFeedbackNotifications" 1
-                } else {
-                    Set-PrivacyRegKey "HKCU:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" "DoNotShowFeedbackNotifications" 0
-                }
-
-                # 12. Bing Web Search
-                if ($cfg.BingSearch) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Bing Web Search in Start Menu")
-                    Set-PrivacyRegKey "HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "DisableSearchBoxSuggestions" 1
-                } else {
-                    Set-PrivacyRegKey "HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "DisableSearchBoxSuggestions" 0
-                }
-
-                # 13. Copilot
-                if ($cfg.Copilot) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Windows Copilot & AI Features")
-                    Set-PrivacyRegKey "HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot" "TurnOffWindowsCopilot" 1
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot" "TurnOffWindowsCopilot" 0
-                }
-
-                # 14. Widgets / News & Interests
-                if ($cfg.Widgets) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Taskbar Widgets / News & Interests")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 0
-                } else {
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 1
-                }
-
-                # 15. Wi-Fi Sense
-                if ($cfg.WifiSense) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Wi-Fi Sense (Shared Hotspots)")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config" "AutoConnectAllowedOEM" 0
-                } else {
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config" "AutoConnectAllowedOEM" 1
-                }
-                
-                # 16. Location Services
-                if ($cfg.Location) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling System-wide Location Services")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors" "DisableLocation" 1
-                } else {
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors" "DisableLocation" 0
-                }
-                
-                # 17. App Launch Tracking
-                if ($cfg.AppLaunch) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling App Launch Tracking (Start/Search)")
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackProgs" 0
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackProgs" 1
-                }
-                
-                # 18. Language List
-                if ($cfg.Language) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Language List Website Access")
-                    Set-PrivacyRegKey "HKCU:\Control Panel\International\User Profile" "HttpAcceptLanguageOptOut" 1
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Control Panel\International\User Profile" "HttpAcceptLanguageOptOut" 0
-                }
-                
-                # 19. Online Speech Recognition
-                if ($cfg.Speech) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Online Speech Recognition")
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy" "HasAccepted" 0
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy" "HasAccepted" 1
-                }
-                
-                # 20. Workplace Join Messages
-                if ($cfg.Workplace) {
-                    $Hash.LogQueue.Enqueue("    -> Blocking Workplace Join (Manage Device) Prompts")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WorkplaceJoin" "BlockAADWorkplaceJoin" 1
-                } else {
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WorkplaceJoin" -Name "BlockAADWorkplaceJoin" -ErrorAction SilentlyContinue } catch {}
-                }
-                
-                # 21. OneDrive Auto Backup
-                if ($cfg.OneDrive) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling OneDrive Automatic Folder Backups")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\OneDrive" "KFMBlockOptIn" 1
-                } else {
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\OneDrive" -Name "KFMBlockOptIn" -ErrorAction SilentlyContinue } catch {}
-                }
-                
-                # 22. BitLocker Auto Encryption
-                if ($cfg.BitLocker) {
-                    $Hash.LogQueue.Enqueue("    -> Preventing BitLocker Auto-Encryption")
-                    Set-PrivacyRegKey "HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker" "PreventDeviceEncryption" 1
-                } else {
-                    Set-PrivacyRegKey "HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker" "PreventDeviceEncryption" 0
-                }
-                
-                # 23. Automatic Maintenance
-                if ($cfg.Maintenance) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Automatic System Maintenance")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance" "MaintenanceDisabled" 1
-                } else {
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance" "MaintenanceDisabled" 0
-                }
-                
-                # 24. Remote Assistance
-                if ($cfg.RemoteAssist) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Remote Assistance Connections")
-                    Set-PrivacyRegKey "HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance" "fAllowToGetHelp" 0
-                } else {
-                    Set-PrivacyRegKey "HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance" "fAllowToGetHelp" 1
-                }
-
-                # --- ADVANCED PRIVACY (O&O) ---
-                if ($cfg.AppCamera) {
-                    $Hash.LogQueue.Enqueue("    -> Denying Apps Access to Camera")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessCamera" 2
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsAccessCamera" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.AppMic) {
-                    $Hash.LogQueue.Enqueue("    -> Denying Apps Access to Microphone")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessMicrophone" 2
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsAccessMicrophone" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.AppAccountInfo) {
-                    $Hash.LogQueue.Enqueue("    -> Denying Apps Access to Account Info")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessAccountInfo" 2
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsAccessAccountInfo" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.AppContacts) {
-                    $Hash.LogQueue.Enqueue("    -> Denying Apps Access to Contacts")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessContacts" 2
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsAccessContacts" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.AppCalendar) {
-                    $Hash.LogQueue.Enqueue("    -> Denying Apps Access to Calendar")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessCalendar" 2
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsAccessCalendar" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.AppEmail) {
-                    $Hash.LogQueue.Enqueue("    -> Denying Apps Access to Email")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessEmail" 2
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsAccessEmail" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.AppCallHistory) {
-                    $Hash.LogQueue.Enqueue("    -> Denying Apps Access to Call History")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessCallHistory" 2
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsAccessCallHistory" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.AppTasks) {
-                    $Hash.LogQueue.Enqueue("    -> Denying Apps Access to Tasks")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessTasks" 2
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsAccessTasks" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.AppMessages) {
-                    $Hash.LogQueue.Enqueue("    -> Denying Apps Access to Messages")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessMessaging" 2
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsAccessMessaging" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.DefenderTelemetry) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Windows Defender Telemetry (Spynet)")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet" "SpynetReporting" 0
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet" "SubmitSamplesConsent" 2
-                } else {
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet" -Name "SpynetReporting" -ErrorAction SilentlyContinue } catch {}
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet" -Name "SubmitSamplesConsent" -ErrorAction SilentlyContinue } catch {}
-                }
-
-                if ($cfg.SmartScreen) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling SmartScreen Filter")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" "EnableSmartScreen" 0
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" -Name "EnableSmartScreen" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.P2PUpdate) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Windows Update Peer-to-Peer (Delivery Optimization)")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization" "DODownloadMode" 0
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization" -Name "DODownloadMode" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.Cortana) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Cortana")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" "AllowCortana" 0
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" -Name "AllowCortana" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.CEIP) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Customer Experience Improvement Program (CEIP)")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows" "CEIPEnable" 0
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows" -Name "CEIPEnable" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.Handwriting) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Typing and Inking Telemetry")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\TabletPC" "PreventHandwritingDataSharing" 1
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\InputPersonalization" "AllowInputPersonalization" 0
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\InputPersonalization" "RestrictImplicitTextCollection" 1
-                } else { 
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\TabletPC" -Name "PreventHandwritingDataSharing" -ErrorAction SilentlyContinue } catch {}
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\InputPersonalization" -Name "AllowInputPersonalization" -ErrorAction SilentlyContinue } catch {}
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\InputPersonalization" -Name "RestrictImplicitTextCollection" -ErrorAction SilentlyContinue } catch {}
-                }
-
-                if ($cfg.AutoDriverUpdate) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Automatic Driver Updates")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" "ExcludeWUDriversInQualityUpdate" 1
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" -Name "ExcludeWUDriversInQualityUpdate" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.EdgeTelemetry) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Microsoft Edge Telemetry")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "DiagnosticData" 0
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "SendSiteInfoToImproveServices" 0
-                } else { 
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -Name "DiagnosticData" -ErrorAction SilentlyContinue } catch {}
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -Name "SendSiteInfoToImproveServices" -ErrorAction SilentlyContinue } catch {}
-                }
-
-                if ($cfg.EdgeCopilot) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Microsoft Edge Copilot & Sidebar")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "HubsSidebarEnabled" 0
-                } else { try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -Name "HubsSidebarEnabled" -ErrorAction SilentlyContinue } catch {} }
-
-                if ($cfg.EdgeSearchAds) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Microsoft Edge Search Suggestions")
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "SearchSuggestEnabled" 0
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "ResolveNavigationErrorsUseWebService" 0
-                } else { 
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -Name "SearchSuggestEnabled" -ErrorAction SilentlyContinue } catch {}
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Edge" -Name "ResolveNavigationErrorsUseWebService" -ErrorAction SilentlyContinue } catch {}
-                }
-
-                # --- PERFORMANCE & GAMING ---
-                $Hash.LogQueue.Enqueue(">>> Applying Performance & Gaming settings...")
-                # 25. Game Mode
-                if ($cfg.GameMode) {
-                    $Hash.LogQueue.Enqueue("    -> Enabling Windows Game Mode")
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\GameBar" "AutoGameModeEnabled" 1
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\GameBar" "AutoGameModeEnabled" 0
-                }
-
-                # 26. CPU Priority & Responsiveness
-                if ($cfg.CpuPriority) {
-                    $Hash.LogQueue.Enqueue("    -> Optimizing CPU/GPU Priority & System Responsiveness for Gaming")
-                    Set-PrivacyRegKey "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games" "Priority" 6
-                    Set-PrivacyRegKey "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games" "Scheduling Category" "High" "String"
-                    Set-PrivacyRegKey "HKLM:\Software\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games" "GPU Priority" 8
-                    Set-PrivacyRegKey "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" "SystemResponsiveness" 10
-                } else {
-                    Set-PrivacyRegKey "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games" "Priority" 2
-                    Set-PrivacyRegKey "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games" "Scheduling Category" "Medium" "String"
-                    Set-PrivacyRegKey "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games" "GPU Priority" 2
-                    Set-PrivacyRegKey "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" "SystemResponsiveness" 20
-                }
-
-                # 27. Hardware-Accelerated GPU Scheduling (HAGS)
-                if ($cfg.HwSchMode) {
-                    $Hash.LogQueue.Enqueue("    -> Enabling Hardware-Accelerated GPU Scheduling (HAGS)")
-                    Set-PrivacyRegKey "HKLM:\System\CurrentControlSet\Control\GraphicsDrivers" "HwSchMode" 2
-                } else {
-                    Set-PrivacyRegKey "HKLM:\System\CurrentControlSet\Control\GraphicsDrivers" "HwSchMode" 1
-                }
-
-                # 28. Fullscreen Optimizations (Disable)
-                if ($cfg.FSO) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Fullscreen Optimizations")
-                    Set-PrivacyRegKey "HKCU:\System\GameConfigStore" "GameDVR_FSEBehaviorMode" 2
-                } else {
-                    Set-PrivacyRegKey "HKCU:\System\GameConfigStore" "GameDVR_FSEBehaviorMode" 0
-                }
-
-                # 29. Xbox Game DVR & Bar (Disable)
-                if ($cfg.GameDVR) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Xbox Game DVR & Game Bar")
-                    Set-PrivacyRegKey "HKCU:\System\GameConfigStore" "GameDVR_Enabled" 0
-                    Set-PrivacyRegKey "HKLM:\Software\Microsoft\Windows\CurrentVersion\GameConfigStore" "GameDVR_Enabled" 0
-                    Set-PrivacyRegKey "HKLM:\Software\Policies\Microsoft\Windows\GameDVR" "AllowGameDVR" 0
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\GameBar" "UseNexusForGameBarEnabled" 0
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\GameBar" "ShowStartupPanel" 0
-                } else {
-                    Set-PrivacyRegKey "HKCU:\System\GameConfigStore" "GameDVR_Enabled" 1
-                    Set-PrivacyRegKey "HKLM:\Software\Microsoft\Windows\CurrentVersion\GameConfigStore" "GameDVR_Enabled" 1
-                    try { Remove-ItemProperty -Path "HKLM:\Software\Policies\Microsoft\Windows\GameDVR" -Name "AllowGameDVR" -ErrorAction SilentlyContinue } catch {}
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\GameBar" "UseNexusForGameBarEnabled" 1
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\GameBar" "ShowStartupPanel" 1
-                }
-
-                # 30. Mouse Acceleration (Disable)
-                if ($cfg.MouseAccel) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Enhance Pointer Precision (Mouse Acceleration)")
-                    Set-PrivacyRegKey "HKCU:\Control Panel\Mouse" "MouseSpeed" "0" "String"
-                    Set-PrivacyRegKey "HKCU:\Control Panel\Mouse" "MouseThreshold1" "0" "String"
-                    Set-PrivacyRegKey "HKCU:\Control Panel\Mouse" "MouseThreshold2" "0" "String"
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Control Panel\Mouse" "MouseSpeed" "1" "String"
-                    Set-PrivacyRegKey "HKCU:\Control Panel\Mouse" "MouseThreshold1" "6" "String"
-                    Set-PrivacyRegKey "HKCU:\Control Panel\Mouse" "MouseThreshold2" "10" "String"
-                }
-
-                # 31. Menu Show Delay
-                if ($cfg.MenuDelay) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Menu Show Delay")
-                    Set-PrivacyRegKey "HKCU:\Control Panel\Desktop" "MenuShowDelay" "0" "String"
-                } else {
-                    Set-PrivacyRegKey "HKCU:\Control Panel\Desktop" "MenuShowDelay" "400" "String"
-                }
-
-                # 32. Startup Delay
-                if ($cfg.StartupDelay) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Startup Delay for Apps")
-                    Set-PrivacyRegKey "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize" "StartupDelayInMSec" 0
-                } else {
-                    try { Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize" -Name "StartupDelayInMSec" -ErrorAction SilentlyContinue } catch {}
-                }
-
-                # 33. Background Apps (Disable)
-                if ($cfg.BackgroundApps) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Apps Running in Background")
-                    Set-PrivacyRegKey "HKCU:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsRunInBackground" 2
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsRunInBackground" 2
-                } else {
-                    try { Remove-ItemProperty -Path "HKCU:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsRunInBackground" -ErrorAction SilentlyContinue } catch {}
-                    try { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" -Name "LetAppsRunInBackground" -ErrorAction SilentlyContinue } catch {}
-                }
-
-                # 34. Network Throttling (Disable)
-                if ($cfg.NetworkThrottling) {
-                    $Hash.LogQueue.Enqueue("    -> Disabling Network Throttling for Gaming")
-                    Set-PrivacyRegKey "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" "NetworkThrottlingIndex" 10
-                } else {
-                    Set-PrivacyRegKey "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" "NetworkThrottlingIndex" 5
-                }
-
-                # 35. Storage Sense (Enable)
-                if ($cfg.StorageSense) {
-                    $Hash.LogQueue.Enqueue("    -> Enabling Storage Sense")
-                    Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy" "01" 1
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense" "AllowStorageSenseGlobal" 1
-                } else {
-                    Set-PrivacyRegKey "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy" "01" 0
-                    Set-PrivacyRegKey "HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense" "AllowStorageSenseGlobal" 0
-                }
-
                 $Hash.LogQueue.Enqueue("[+] Optimization & Customization settings applied successfully.")
                 $Hash.Result = "Success"
             }
@@ -2703,18 +2719,53 @@ $bgJobBlock = {
     }
 }
 
+#endregion
+
+#region UI Timer & Event Handlers
+
 # 5. Helper Function to safely dispatch jobs to the Runspace
+$script:LogBuffer = [System.Collections.Generic.List[string]]::new()
+$script:MaxLogLines = 2000
+$script:InModalDialog = $false
+
+function Add-LogLineToUi {
+    param([string]$Line, [switch]$IsProgress)
+    if ($IsProgress) {
+        if ($script:LastLogWasProgress -and $script:LogBuffer.Count -gt 0) {
+            $script:LogBuffer[$script:LogBuffer.Count - 1] = $Line
+        } else {
+            $script:LogBuffer.Add($Line)
+        }
+        $script:LastLogWasProgress = $true
+    } else {
+        $script:LogBuffer.Add($Line)
+        $script:LastLogWasProgress = $false
+    }
+    if ($script:LogBuffer.Count -gt $script:MaxLogLines) {
+        $excess = $script:LogBuffer.Count - $script:MaxLogLines
+        $script:LogBuffer.RemoveRange(0, $excess)
+    }
+}
+
 function Start-WingetJob($Action, $Query, $Id, $StatusMsg, $IsAdmin = $false, $CreateRestore = $false, $Manager = "Winget") {
     # Check if a job is already running and warn the user
     if ($script:IsJobRunning) {
         [System.Windows.MessageBox]::Show("A task is currently running in the background.`n`nPlease wait for it to finish or click 'Stop' before starting a new action.", "Task in Progress", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning)
         return
     }
-    
+
+    # Recreate runspace cleanly if previous job was forcefully stopped or runspace broke
+    if ($script:WasJobStopped -or $null -eq $script:runspace -or $script:runspace.RunspaceStateInfo.State -ne 'Opened') {
+        try { if ($script:runspace) { $script:runspace.Close(); $script:runspace.Dispose() } } catch {}
+        $script:runspace = New-WorkerRunspace
+        $script:WasJobStopped = $false
+    }
+
     $script:IsJobRunning = $true
     $script:LastLogWasProgress = $false
-    
+
     # Clear the live log UI and Queue
+    $script:LogBuffer.Clear()
     $LogTextBox.Clear()
     $dummy = [string]::Empty
     while ($syncHash.LogQueue.TryDequeue([ref]$dummy)) {}
@@ -2723,74 +2774,24 @@ function Start-WingetJob($Action, $Query, $Id, $StatusMsg, $IsAdmin = $false, $C
     if ($Action -in @('Install', 'Uninstall', 'Update', 'UtilSystemScan', 'UtilResetWU', 'UtilRestorePoint', 'UtilLongPath', 'UtilDisableLongPath', 'UtilResetNet', 'UtilSMB', 'UtilDisableSMB', 'UtilFileSharing', 'UtilDisableFileSharing', 'UtilDriverUpdate', 'UtilSDIO', 'UtilWingetRepair', 'UtilStoreRepair', 'UtilDiskCleanup', 'UtilIconCache', 'UtilClearLogs', 'ApplyOptimizations', 'UtilExportODBC', 'UtilImportODBC')) {
         $LogExpander.IsExpanded = $true
     }
-    
+
     # Activate Progress Bar and Stop Button
     $JobProgress.Visibility = 'Visible'
     $JobProgress.IsIndeterminate = $true
     $JobProgress.Value = 0
     $StopJobBtn.Visibility = 'Visible'
     $StopJobBtn.IsEnabled = $true
-    
+
     $StatusText.Text = $StatusMsg
     $syncHash.Action = $Action
     $syncHash.Result = $null
     $syncHash.Progress = $null
-    $syncHash.StatusMsg = $StatusMsg # Store the base message so we can append % to it later
+    $syncHash.StatusMsg = $StatusMsg
 
     $script:psInstance = [PowerShell]::Create().AddScript($bgJobBlock).AddArgument($Action).AddArgument($Query).AddArgument($Id).AddArgument($syncHash).AddArgument($IsAdmin).AddArgument($CreateRestore).AddArgument($Manager)
-    $script:psInstance.Runspace = $runspace
+    $script:psInstance.Runspace = $script:runspace
     $script:asyncResult = $script:psInstance.BeginInvoke()
-    $timer.Start()
-}
-
-# --- Heuristic Leftover Scanner Function ---
-function Get-SafeLeftoverPaths {
-    param($AppId, $AppName)
-    
-    $terms = @()
-    $parts = $AppId -split '\.'
-    
-    if ($parts.Count -ge 2) {
-        $terms += "$($parts[0])\$($parts[1])" # e.g. Mozilla\Firefox
-        $terms += $parts[1] # e.g. Firefox
-    } else {
-        $terms += $AppId
-    }
-    
-    # Extract the first distinct word of the App Name
-    $nameWord = ($AppName -split '\s+') | Where-Object { $_.Length -gt 3 } | Select-Object -First 1
-    if ($nameWord) { $terms += $nameWord }
-    
-    # CRITICAL: Strict blacklist to prevent deleting OS/Shared components
-    $unsafe = @('microsoft','windows','intel','amd','nvidia','system','software','common','program','google','apple','adobe','oracle','java','video','music','documents','desktop','downloads','users','admin','local','roaming','temp')
-    $validTerms = $terms | Where-Object { $_.Length -gt 3 -and $_.ToLower() -notin $unsafe } | Select-Object -Unique
-    
-    $leftovers = @()
-    $baseDirs = @($env:LOCALAPPDATA, $env:APPDATA, $env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)})
-    $regBases = @("HKCU:\SOFTWARE", "HKLM:\SOFTWARE")
-    
-    foreach ($term in $validTerms) {
-        foreach ($dir in $baseDirs) {
-            $p = Join-Path $dir $term
-            if (Test-Path $p -ErrorAction SilentlyContinue) {
-                # Protect root directories from accidental matches
-                if ($p.Length -gt ($dir.Length + 2)) {
-                    $leftovers += [PSCustomObject]@{ Selected=$true; Type="Folder"; Path=$p }
-                }
-            }
-        }
-        foreach ($reg in $regBases) {
-            $p = Join-Path $reg $term
-            if (Test-Path $p -ErrorAction SilentlyContinue) {
-                # Protect base registry nodes
-                if ($p.Length -gt ($reg.Length + 2)) {
-                    $leftovers += [PSCustomObject]@{ Selected=$true; Type="Registry"; Path=$p }
-                }
-            }
-        }
-    }
-    # Deduplicate matches
-    return $leftovers | Group-Object Path | ForEach-Object { $_.Group[0] }
+    if (-not $timer.IsEnabled) { $timer.Start() }
 }
 
 # 6. Setup the UI Timer to check job status
@@ -2798,11 +2799,13 @@ $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(200)
 
 $timer.Add_Tick({
+    if ($script:InModalDialog) { return }
+
     # --- Monitor Background Network State ---
     if ($syncHash.IsOnline -ne $null -and $syncHash.IsOnline -ne $script:IsOnline) {
         $script:IsOnline = $syncHash.IsOnline
         Set-OfflineMode
-        
+
         if ($script:IsOnline) {
             $syncHash.LogQueue.Enqueue("`r`n[NETWORK] Internet connection restored. Online mode activated.")
         } else {
@@ -2810,82 +2813,56 @@ $timer.Add_Tick({
         }
     }
 
-    # Drain the live log queue
+    # Drain the live log queue into bounded List[string] (avoids O(N^2) string copying)
     $logLine = [string]::Empty
-    $queueItems = @()
+    $hasNewLogs = $false
     while ($syncHash.LogQueue.TryDequeue([ref]$logLine)) {
-        $queueItems += $logLine
-    }
-    
-    # Process updates into the LogTextBox
-    if ($queueItems.Count -gt 0) {
-        $txt = $LogTextBox.Text
-        
-        foreach ($item in $queueItems) {
-            # Check if this line is a streaming progress update
-            if ($item -match "^\[PROGRESS\](.*)") {
-                $progText = $matches[1]
-                
-                if ($script:LastLogWasProgress) {
-                    # Overwrite the last line for a seamless streaming effect
-                    $idx = $txt.LastIndexOf("`r`n")
-                    if ($idx -ge 0) { $txt = $txt.Substring(0, $idx) } else { $txt = "" }
-                }
-                
-                if ($txt.Length -gt 0) { $txt += "`r`n$progText" } else { $txt = "$progText" }
-                $script:LastLogWasProgress = $true
-            } else {
-                # Normal log line
-                if ($txt.Length -gt 0) { $txt += "`r`n$item" } else { $txt = "$item" }
-                $script:LastLogWasProgress = $false
-            }
+        $hasNewLogs = $true
+        if ($logLine -match "^\[PROGRESS\](.*)") {
+            Add-LogLineToUi -Line $matches[1] -IsProgress
+        } else {
+            Add-LogLineToUi -Line $logLine
         }
-        
-        $LogTextBox.Text = $txt
+    }
+
+    if ($hasNewLogs) {
+        $LogTextBox.Text = ($script:LogBuffer -join "`r`n")
         $LogTextBox.ScrollToEnd()
     }
-    
+
     # Check if a live percentage was reported back from Winget (for the GUI bar)
     if ($syncHash.Progress -ne $null) {
         if ($JobProgress.IsIndeterminate) {
-            # Switch from spinning mode to solid fill mode
             $JobProgress.IsIndeterminate = $false
         }
-        $JobProgress.Value = $syncHash.Progress
-        $StatusText.Text = "$($syncHash.StatusMsg) - $($syncHash.Progress)%"
+        $clampedPct = [math]::Min(100, [math]::Max(0, [int]$syncHash.Progress))
+        $JobProgress.Value = $clampedPct
+        $StatusText.Text = "$($syncHash.StatusMsg) - $clampedPct%"
     }
 
     if ($script:asyncResult -ne $null -and $script:asyncResult.IsCompleted) {
-        # REMOVED $timer.Stop() here so the UI continues checking network state even when idle!
-        
         try {
             $script:psInstance.EndInvoke($script:asyncResult)
         } catch {
-            # This triggers if the user clicks the "Stop" button and aborts the pipeline
             $syncHash.Result = "Error: Operation was cancelled by the user."
         }
-        
-        $script:psInstance.Dispose()
-        
-        # Reset states so we don't process completion twice and don't freeze the progress bar
-        $script:asyncResult = $null 
+
+        try { $script:psInstance.Dispose() } catch {}
+        $script:psInstance = $null
+        $script:asyncResult = $null
         $syncHash.Progress = $null
-        
-        # Mark the job as finished EARLY so chained jobs (like Refreshing) can start successfully
         $script:IsJobRunning = $false
-        
-        # Disable Progress Bar and Stop button
+
         $JobProgress.IsIndeterminate = $false
         $JobProgress.Visibility = 'Hidden'
         $StopJobBtn.Visibility = 'Hidden'
-        
+
         $res = $syncHash.Result
         $action = $syncHash.Action
-        
+
         if ($res -is [string] -and $res -match "^Error") {
             $StatusText.Text = "Operation failed: $res"
         } else {
-            # Route the data to the correct Grid based on what action just finished
             switch ($action) {
                 'Search' {
                     if ($res -ne $null -and $res.Count -gt 0) {
@@ -2898,50 +2875,39 @@ $timer.Add_Tick({
                 }
                 'Installed' {
                     if ($res -ne $null -and $res.Count -gt 0) {
-                        # Sort so packages with updates are on top, then sort alphabetically
                         $script:AllInstalledApps = @($res | Sort-Object -Property @{Expression="HasUpdate"; Descending=$true}, Name)
-                        
-                        # Split into two lists based on standard Windows Store / Appx / MSIX heuristics
-                        $desktopApps = @($script:AllInstalledApps | Where-Object { $_.Source -ne 'msstore' -and $_.Id -notmatch '_[a-zA-Z0-9]{13}$' -and $_.Id -notmatch '^MSIX\\' })
-                        $windowsApps = @($script:AllInstalledApps | Where-Object { $_.Source -eq 'msstore' -or $_.Id -match '_[a-zA-Z0-9]{13}$' -or $_.Id -match '^MSIX\\' })
-                        
-                        $InstalledGrid.ItemsSource = $desktopApps
-                        $WindowsAppsGrid.ItemsSource = $windowsApps
-                        
-                        # Count how many packages have updates
+                        $split = Split-InstalledApps -Apps $script:AllInstalledApps
+                        $InstalledGrid.ItemsSource = $split.DesktopApps
+                        $WindowsAppsGrid.ItemsSource = $split.WindowsApps
+
                         $updateCount = @($res | Where-Object { $_.HasUpdate -eq $true }).Count
-                        $StatusText.Text = "Loaded $($desktopApps.Count) Desktop Apps and $($windowsApps.Count) Windows Apps. Found $updateCount available updates."
+                        $StatusText.Text = "Loaded $($split.DesktopApps.Count) Desktop Apps and $($split.WindowsApps.Count) Windows Apps. Found $updateCount available updates."
                     } else {
                         $InstalledGrid.ItemsSource = $null
                         $WindowsAppsGrid.ItemsSource = $null
                         $StatusText.Text = "No apps found (or Winget failed to connect to the network)."
                     }
                 }
-                'Install' { 
-                    $StatusText.Text = "Installation finished successfully." 
-                    $script:InstallQueue.Clear() # Empty the queue when finished
-                    
-                    # Uncheck all template checkboxes to match the empty queue
-                    foreach ($chk in $TemplateCheckboxes) {
-                        $chk.IsChecked = $false
-                    }
+                'Install' {
+                    $StatusText.Text = "Installation finished successfully."
+                    $script:InstallQueue.Clear()
+                    foreach ($chk in $TemplateCheckboxes) { $chk.IsChecked = $false }
                 }
-                'Uninstall' { 
+                'Uninstall' {
                     $StatusText.Text = "Uninstallation finished. Scanning for leftovers..."
-                    
-                    # Run the Heuristic Leftover Scanner
-                    $allLeftovers = @()
+
+                    $allLeftovers = [System.Collections.Generic.List[psobject]]::new()
                     if ($syncHash.TargetApps) {
                         foreach ($app in $syncHash.TargetApps) {
-                            $leftovers = Get-SafeLeftoverPaths -AppId $app.Id -AppName $app.Name
-                            $allLeftovers += $leftovers
+                            $mgr = if ($app.PSObject.Properties['Manager']) { $app.Manager } else { "Winget" }
+                            $leftovers = Get-SafeLeftoverPaths -AppId $app.Id -AppName $app.Name -Manager $mgr
+                            foreach ($l in $leftovers) { $allLeftovers.Add($l) }
                         }
                     }
-                    
+
                     if ($allLeftovers.Count -gt 0) {
-                        # Display the Custom Cleanup UI
                         $leftoverXaml = @"
-                        <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="Cleanup Leftovers" Width="650" Height="400" Background="#1E1E1E" Foreground="#D4D4D4" WindowStartupLocation="CenterScreen">
+                        <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="Cleanup Leftovers" Width="680" Height="420" Background="#1E1E1E" Foreground="#D4D4D4" WindowStartupLocation="CenterOwner">
                             <Window.Resources>
                                 <Style TargetType="DataGridColumnHeader">
                                     <Setter Property="Background" Value="#2D2D30"/>
@@ -2958,7 +2924,7 @@ $timer.Add_Tick({
                                     <RowDefinition Height="*"/>
                                     <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
-                                <TextBlock Text="The following leftover folders and registry keys were found. Select items to permanently remove:" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                                <TextBlock Text="Potential leftover folders and registry keys were found (unchecked by default for safety). Review carefully before permanently deleting:" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,10"/>
                                 <DataGrid Name="LeftoversGrid" Grid.Row="1" AutoGenerateColumns="False" CanUserAddRows="False" Background="#2D2D30" Foreground="#D4D4D4" BorderBrush="#3F3F46" HeadersVisibility="Column" RowBackground="#2D2D30" AlternatingRowBackground="#252526" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#3F3F46">
                                     <DataGrid.Columns>
                                         <DataGridCheckBoxColumn Header="Remove" Binding="{Binding Selected, UpdateSourceTrigger=PropertyChanged}" Width="70">
@@ -2970,62 +2936,80 @@ $timer.Add_Tick({
                                         <DataGridTextColumn Header="Path" Binding="{Binding Path}" IsReadOnly="True" Width="*"/>
                                     </DataGrid.Columns>
                                 </DataGrid>
-                                <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,15,0,0">
-                                    <Button Name="SkipBtn" Content="Skip" Width="80" Padding="8" Margin="0,0,10,0" Background="#3F3F46" Foreground="White" BorderThickness="0" Cursor="Hand"/>
-                                    <Button Name="DeleteBtn" Content="Delete Selected" Width="140" Padding="8" Background="#FF4444" Foreground="White" BorderThickness="0" FontWeight="Bold" Cursor="Hand"/>
-                                </StackPanel>
+                                <DockPanel Grid.Row="2" Margin="0,15,0,0">
+                                    <Button Name="SelectAllLeftoversBtn" Content="Select All" Width="95" Padding="8" Background="#3F3F46" Foreground="White" BorderThickness="0" Cursor="Hand" DockPanel.Dock="Left"/>
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button Name="SkipBtn" Content="Skip" Width="80" Padding="8" Margin="0,0,10,0" Background="#3F3F46" Foreground="White" BorderThickness="0" Cursor="Hand"/>
+                                        <Button Name="DeleteBtn" Content="Delete Selected" Width="140" Padding="8" Background="#FF4444" Foreground="White" BorderThickness="0" FontWeight="Bold" Cursor="Hand"/>
+                                    </StackPanel>
+                                </DockPanel>
                             </Grid>
                         </Window>
 "@
                         $lReader = (New-Object System.Xml.XmlNodeReader ([xml]$leftoverXaml))
                         $lWindow = [Windows.Markup.XamlReader]::Load($lReader)
-                        
+                        $lWindow.Owner = $Window
+
                         $LeftoversGrid = $lWindow.FindName("LeftoversGrid")
+                        $SelectAllLeftoversBtn = $lWindow.FindName("SelectAllLeftoversBtn")
                         $SkipBtn = $lWindow.FindName("SkipBtn")
                         $DeleteBtn = $lWindow.FindName("DeleteBtn")
-                        
-                        # Populate DataGrid
+
                         $obsLeftovers = New-Object System.Collections.ObjectModel.ObservableCollection[object]
                         foreach ($l in $allLeftovers) { $obsLeftovers.Add($l) }
                         $LeftoversGrid.ItemsSource = $obsLeftovers
-                        
+
+                        $SelectAllLeftoversBtn.Add_Click({
+                            foreach ($item in $obsLeftovers) { $item.Selected = $true }
+                            $LeftoversGrid.Items.Refresh()
+                        })
                         $SkipBtn.Add_Click({ $lWindow.Close() })
                         $DeleteBtn.Add_Click({
-                            foreach ($item in $obsLeftovers) {
-                                if ($item.Selected) {
-                                    try {
-                                        Remove-Item -Path $item.Path -Recurse -Force -ErrorAction SilentlyContinue
-                                    } catch { }
+                            $selectedItems = @($obsLeftovers | Where-Object { $_.Selected })
+                            if ($selectedItems.Count -eq 0) {
+                                $lWindow.Close()
+                                return
+                            }
+                            $confirm = [System.Windows.MessageBox]::Show("Permanently delete $($selectedItems.Count) selected leftover item(s)? This cannot be undone.", "Confirm Permanent Delete", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
+                            if ($confirm -ne 'Yes') { return }
+                            foreach ($item in $selectedItems) {
+                                try {
+                                    Remove-Item -LiteralPath $item.Path -Recurse -Force -ErrorAction Stop
+                                    $syncHash.LogQueue.Enqueue("[+] Removed leftover: $($item.Path)")
+                                } catch {
+                                    $syncHash.LogQueue.Enqueue("[-] Failed to remove $($item.Path): $($_.Exception.Message)")
                                 }
                             }
                             $lWindow.Close()
                         })
-                        
-                        $lWindow.ShowDialog() | Out-Null
+
+                        $script:InModalDialog = $true
+                        try { $lWindow.ShowDialog() | Out-Null } finally { $script:InModalDialog = $false }
                     }
-                    
+
                     $syncHash.TargetApps = $null
                     Start-WingetJob -Action "Installed" -Query "" -Id "" -StatusMsg "Refreshing installed packages..."
-                    return # Skip re-enabling UI so the refresh can begin immediately
+                    return
                 }
-                'Update' { 
+                'Update' {
                     $StatusText.Text = "Update finished."
                     Start-WingetJob -Action "Installed" -Query "" -Id "" -StatusMsg "Refreshing installed packages..."
-                    return 
+                    return
                 }
                 'ShowDetails' {
                     $StatusText.Text = "App details loaded."
-                    # Display the details in a new lightweight popup window
                     $detailXaml = @"
                     <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                            Title="App Details" Height="450" Width="650" WindowStartupLocation="CenterScreen" Background="#1E1E1E">
+                            Title="App Details" Height="450" Width="650" WindowStartupLocation="CenterOwner" Background="#1E1E1E">
                         <TextBox Text="{Binding Mode=OneWay}" IsReadOnly="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="13" Margin="10" Background="#2D2D30" Foreground="#D4D4D4" BorderBrush="#3F3F46"/>
                     </Window>
 "@
                     $detailReader = (New-Object System.Xml.XmlNodeReader ([xml]$detailXaml))
                     $detailWindow = [Windows.Markup.XamlReader]::Load($detailReader)
+                    $detailWindow.Owner = $Window
                     $detailWindow.DataContext = $res
-                    $detailWindow.ShowDialog() | Out-Null
+                    $script:InModalDialog = $true
+                    try { $detailWindow.ShowDialog() | Out-Null } finally { $script:InModalDialog = $false }
                 }
                 'UtilSystemScan' { $StatusText.Text = "System scan and repair completed." }
                 'UtilResetWU'    { $StatusText.Text = "Windows Update services reset completed." }
@@ -3055,103 +3039,31 @@ $timer.Add_Tick({
     }
 })
 
-# --- Privacy & Customization Check/Read Function ---
+# --- Privacy & Customization Check/Read Function (Data-Driven) ---
 function Read-OptimizeStates {
-    # Helper to read registry silently
-    function Get-PrivacyValue($Path, $Name, $ExpectedValue) {
+    function Test-RegistryState($Path, $Name, $ExpectedValues) {
         try {
             $val = (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name
-            return ("$val" -eq "$ExpectedValue")
+            foreach ($exp in @($ExpectedValues)) {
+                if ("$val" -eq "$exp") { return $true }
+            }
+            return $false
         } catch { return $false }
     }
-    
-    # Read Customization States
-    $ChkDarkSystem.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "SystemUsesLightTheme" 0
-    $ChkDarkApps.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "AppsUseLightTheme" 0
-    $ChkDisableTransparency.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "EnableTransparency" 0
-    $ChkTaskbarAccent.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" "ColorPrevalence" 1
-    $ChkTitlebarAccent.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\DWM" "ColorPrevalence" 1
-    
-    $ChkTaskbarLeft.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarAl" 0
-    $ChkHideSearch.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search" "SearchboxTaskbarMode" 0
-    $ChkHideTaskView.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowTaskViewButton" 0
-    $ChkHideChat.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarMn" 0
 
-    $ChkStartMorePins.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_Layout" 1
-    $ChkStartHideRecentApps.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "HideRecentlyAddedApps" 1
-    $ChkStartHideMostUsed.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "ShowOrHideMostUsedApps" 1
-    $ChkStartHideRecentDocs.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackDocs" 0
-
-    $ChkExpHidden.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Hidden" 1
-    $ChkExpExt.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "HideFileExt" 0
-    $ChkExpThisPC.IsChecked = (Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "LaunchTo" 1)
-    $ChkExpCompact.IsChecked = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "UseCompactMode" 1
-    try {
-        $classicMenuExists = Test-Path "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"
-        $ChkExpClassicMenu.IsChecked = $classicMenuExists
-    } catch { $ChkExpClassicMenu.IsChecked = $false }
-
-    # Read Privacy States
-    $ChkTelemetry.IsChecked   = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" "AllowTelemetry" 0
-    $ChkLocation.IsChecked    = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors" "DisableLocation" 1
-    $ChkActivity.IsChecked    = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" "EnableActivityFeed" 0
-    $ChkAppLaunch.IsChecked   = Get-PrivacyValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackProgs" 0
-    $ChkLanguage.IsChecked    = Get-PrivacyValue "HKCU:\Control Panel\International\User Profile" "HttpAcceptLanguageOptOut" 1
-    $ChkSpeech.IsChecked      = Get-PrivacyValue "HKCU:\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy" "HasAccepted" 0
-    $ChkTailoredExp.IsChecked = Get-PrivacyValue "HKCU:\Software\Policies\Microsoft\Windows\CloudContent" "DisableTailoredExperiencesWithDiagnosticData" 1
-    $ChkWER.IsChecked         = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" "Disabled" 1
-    $ChkFeedback.IsChecked    = Get-PrivacyValue "HKCU:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" "DoNotShowFeedbackNotifications" 1
-    $ChkWorkplace.IsChecked   = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WorkplaceJoin" "BlockAADWorkplaceJoin" 1
-    $ChkOneDrive.IsChecked    = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\OneDrive" "KFMBlockOptIn" 1
-    $ChkBingSearch.IsChecked  = Get-PrivacyValue "HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "DisableSearchBoxSuggestions" 1
-    $ChkStartAds.IsChecked    = Get-PrivacyValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338388Enabled" 0
-    $ChkLockScreenAds.IsChecked = Get-PrivacyValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-338387Enabled" 0
-    $ChkExplorerAds.IsChecked = Get-PrivacyValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowSyncProviderNotifications" 0
-    $ChkWelcomeExp.IsChecked  = Get-PrivacyValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" "SubscribedContent-310093Enabled" 0
-    $ChkAdId.IsChecked        = Get-PrivacyValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" "Enabled" 0
-    $ChkBitLocker.IsChecked   = Get-PrivacyValue "HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker" "PreventDeviceEncryption" 1
-    $ChkCopilot.IsChecked     = Get-PrivacyValue "HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot" "TurnOffWindowsCopilot" 1
-    $ChkWidgets.IsChecked     = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 0
-    $ChkMaintenance.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance" "MaintenanceDisabled" 1
-    $ChkConsumer.IsChecked    = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent" "DisableWindowsConsumerFeatures" 1
-    $ChkWifiSense.IsChecked   = Get-PrivacyValue "HKLM:\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config" "AutoConnectAllowedOEM" 0
-    $ChkRemoteAssist.IsChecked= Get-PrivacyValue "HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance" "fAllowToGetHelp" 0
-    
-    # Read Advanced Privacy (O&O) States
-    $ChkAppCamera.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessCamera" 2
-    $ChkAppMic.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessMicrophone" 2
-    $ChkAppAccountInfo.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessAccountInfo" 2
-    $ChkAppContacts.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessContacts" 2
-    $ChkAppCalendar.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessCalendar" 2
-    $ChkAppEmail.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessEmail" 2
-    $ChkAppCallHistory.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessCallHistory" 2
-    $ChkAppTasks.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessTasks" 2
-    $ChkAppMessages.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsAccessMessaging" 2
-    
-    $ChkDefenderTelemetry.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet" "SpynetReporting" 0
-    $ChkSmartScreen.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System" "EnableSmartScreen" 0
-    $ChkP2PUpdate.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization" "DODownloadMode" 0
-    $ChkCortana.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" "AllowCortana" 0
-    $ChkCEIP.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows" "CEIPEnable" 0
-    $ChkHandwriting.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\TabletPC" "PreventHandwritingDataSharing" 1
-    $ChkAutoDriverUpdate.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" "ExcludeWUDriversInQualityUpdate" 1
-    
-    $ChkEdgeTelemetry.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "DiagnosticData" 0
-    $ChkEdgeCopilot.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "HubsSidebarEnabled" 0
-    $ChkEdgeSearchAds.IsChecked = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Edge" "SearchSuggestEnabled" 0
-
-    # Read Performance States
-    $ChkGameMode.IsChecked          = Get-PrivacyValue "HKCU:\Software\Microsoft\GameBar" "AutoGameModeEnabled" 1
-    $ChkCpuPriority.IsChecked       = Get-PrivacyValue "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games" "Priority" 6
-    $ChkHwSchMode.IsChecked         = Get-PrivacyValue "HKLM:\System\CurrentControlSet\Control\GraphicsDrivers" "HwSchMode" 2
-    $ChkFSO.IsChecked               = Get-PrivacyValue "HKCU:\System\GameConfigStore" "GameDVR_FSEBehaviorMode" 2
-    $ChkGameDVR.IsChecked           = Get-PrivacyValue "HKCU:\System\GameConfigStore" "GameDVR_Enabled" 0
-    $ChkMouseAccel.IsChecked        = Get-PrivacyValue "HKCU:\Control Panel\Mouse" "MouseSpeed" "0"
-    $ChkMenuDelay.IsChecked         = Get-PrivacyValue "HKCU:\Control Panel\Desktop" "MenuShowDelay" "0"
-    $ChkStartupDelay.IsChecked      = Get-PrivacyValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize" "StartupDelayInMSec" 0
-    $ChkBackgroundApps.IsChecked    = Get-PrivacyValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsRunInBackground" 2
-    $ChkNetworkThrottling.IsChecked = Get-PrivacyValue "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" "NetworkThrottlingIndex" 10
-    $ChkStorageSense.IsChecked      = Get-PrivacyValue "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy" "01" 1
+    foreach ($item in $script:OptimizeRegistryMap) {
+        $chk = $Window.FindName($item.Control)
+        if (-not $chk) { continue }
+        if ($item.Mode -eq 'ClassicMenuKey') {
+            try {
+                $chk.IsChecked = Test-Path (Join-Path $item.KeyPath "InprocServer32")
+            } catch { $chk.IsChecked = $false }
+        } elseif ($item.Entries.Count -gt 0) {
+            $primary = $item.Entries[0]
+            $expected = if ($primary.ContainsKey('ReadValues')) { $primary.ReadValues } else { @($primary.On) }
+            $chk.IsChecked = Test-RegistryState -Path $primary.Path -Name $primary.Name -ExpectedValues $expected
+        }
+    }
 }
 
 $RefreshOptimizeBtn.Add_Click({
@@ -3160,88 +3072,10 @@ $RefreshOptimizeBtn.Add_Click({
 })
 
 $ApplyOptimizeBtn.Add_Click({
-    $cfg = @{
-        # Customization Elements
-        DarkSystem          = $ChkDarkSystem.IsChecked -eq $true
-        DarkApps            = $ChkDarkApps.IsChecked -eq $true
-        DisableTransparency = $ChkDisableTransparency.IsChecked -eq $true
-        TaskbarAccent       = $ChkTaskbarAccent.IsChecked -eq $true
-        TitlebarAccent      = $ChkTitlebarAccent.IsChecked -eq $true
-        TaskbarLeft         = $ChkTaskbarLeft.IsChecked -eq $true
-        HideSearch          = $ChkHideSearch.IsChecked -eq $true
-        HideTaskView        = $ChkHideTaskView.IsChecked -eq $true
-        HideChat            = $ChkHideChat.IsChecked -eq $true
-        StartMorePins       = $ChkStartMorePins.IsChecked -eq $true
-        StartHideRecentApps = $ChkStartHideRecentApps.IsChecked -eq $true
-        StartHideMostUsed   = $ChkStartHideMostUsed.IsChecked -eq $true
-        StartHideRecentDocs = $ChkStartHideRecentDocs.IsChecked -eq $true
-        ExpHidden           = $ChkExpHidden.IsChecked -eq $true
-        ExpExt              = $ChkExpExt.IsChecked -eq $true
-        ExpThisPC           = $ChkExpThisPC.IsChecked -eq $true
-        ExpCompact          = $ChkExpCompact.IsChecked -eq $true
-        ExpClassicMenu      = $ChkExpClassicMenu.IsChecked -eq $true
-        
-        # Privacy Elements
-        Telemetry     = $ChkTelemetry.IsChecked -eq $true
-        Location      = $ChkLocation.IsChecked -eq $true
-        Activity      = $ChkActivity.IsChecked -eq $true
-        AppLaunch     = $ChkAppLaunch.IsChecked -eq $true
-        Language      = $ChkLanguage.IsChecked -eq $true
-        Speech        = $ChkSpeech.IsChecked -eq $true
-        TailoredExp   = $ChkTailoredExp.IsChecked -eq $true
-        WER           = $ChkWER.IsChecked -eq $true
-        Feedback      = $ChkFeedback.IsChecked -eq $true
-        Workplace     = $ChkWorkplace.IsChecked -eq $true
-        OneDrive      = $ChkOneDrive.IsChecked -eq $true
-        BingSearch    = $ChkBingSearch.IsChecked -eq $true
-        StartAds      = $ChkStartAds.IsChecked -eq $true
-        LockScreenAds = $ChkLockScreenAds.IsChecked -eq $true
-        ExplorerAds   = $ChkExplorerAds.IsChecked -eq $true
-        WelcomeExp    = $ChkWelcomeExp.IsChecked -eq $true
-        AdId          = $ChkAdId.IsChecked -eq $true
-        BitLocker     = $ChkBitLocker.IsChecked -eq $true
-        Copilot       = $ChkCopilot.IsChecked -eq $true
-        Widgets       = $ChkWidgets.IsChecked -eq $true
-        Maintenance   = $ChkMaintenance.IsChecked -eq $true
-        Consumer      = $ChkConsumer.IsChecked -eq $true
-        WifiSense     = $ChkWifiSense.IsChecked -eq $true
-        RemoteAssist  = $ChkRemoteAssist.IsChecked -eq $true
-        
-        # O&O Privacy Elements
-        AppCamera         = $ChkAppCamera.IsChecked -eq $true
-        AppMic            = $ChkAppMic.IsChecked -eq $true
-        AppAccountInfo    = $ChkAppAccountInfo.IsChecked -eq $true
-        AppContacts       = $ChkAppContacts.IsChecked -eq $true
-        AppCalendar       = $ChkAppCalendar.IsChecked -eq $true
-        AppEmail          = $ChkAppEmail.IsChecked -eq $true
-        AppCallHistory    = $ChkAppCallHistory.IsChecked -eq $true
-        AppTasks          = $ChkAppTasks.IsChecked -eq $true
-        AppMessages       = $ChkAppMessages.IsChecked -eq $true
-        
-        DefenderTelemetry = $ChkDefenderTelemetry.IsChecked -eq $true
-        SmartScreen       = $ChkSmartScreen.IsChecked -eq $true
-        P2PUpdate         = $ChkP2PUpdate.IsChecked -eq $true
-        Cortana           = $ChkCortana.IsChecked -eq $true
-        CEIP              = $ChkCEIP.IsChecked -eq $true
-        Handwriting       = $ChkHandwriting.IsChecked -eq $true
-        AutoDriverUpdate  = $ChkAutoDriverUpdate.IsChecked -eq $true
-        
-        EdgeTelemetry     = $ChkEdgeTelemetry.IsChecked -eq $true
-        EdgeCopilot       = $ChkEdgeCopilot.IsChecked -eq $true
-        EdgeSearchAds     = $ChkEdgeSearchAds.IsChecked -eq $true
-
-        # Performance Elements
-        GameMode          = $ChkGameMode.IsChecked -eq $true
-        CpuPriority       = $ChkCpuPriority.IsChecked -eq $true
-        HwSchMode         = $ChkHwSchMode.IsChecked -eq $true
-        FSO               = $ChkFSO.IsChecked -eq $true
-        GameDVR           = $ChkGameDVR.IsChecked -eq $true
-        MouseAccel        = $ChkMouseAccel.IsChecked -eq $true
-        MenuDelay         = $ChkMenuDelay.IsChecked -eq $true
-        StartupDelay      = $ChkStartupDelay.IsChecked -eq $true
-        BackgroundApps    = $ChkBackgroundApps.IsChecked -eq $true
-        NetworkThrottling = $ChkNetworkThrottling.IsChecked -eq $true
-        StorageSense      = $ChkStorageSense.IsChecked -eq $true
+    $cfg = @{}
+    foreach ($item in $script:OptimizeRegistryMap) {
+        $chk = $Window.FindName($item.Control)
+        $cfg[$item.Key] = ($null -ne $chk -and $chk.IsChecked -eq $true)
     }
     $createRestore = $CreateRestorePointOptimizeCheck.IsChecked -eq $true
     Start-WingetJob -Action "ApplyOptimizations" -Query $cfg -Id "" -StatusMsg "Applying optimization & customization settings... Please wait." -CreateRestore $createRestore
@@ -3249,15 +3083,18 @@ $ApplyOptimizeBtn.Add_Click({
 
 # 7. Map Button Clicks
 $StopJobBtn.Add_Click({
-    if ($script:psInstance -ne $null -and $script:asyncResult.IsCompleted -eq $false) {
+    if ($script:psInstance -ne $null -and $script:asyncResult -ne $null -and $script:asyncResult.IsCompleted -eq $false) {
         $StatusText.Text = "Stopping operation..."
         $StopJobBtn.IsEnabled = $false
-        
-        # 1. Stop the PowerShell runspace pipeline immediately
-        $script:psInstance.Stop()
-        
-        # 2. Force kill the underlying winget process to prevent orphaned background downloads/installers
-        Get-Process -Name winget -ErrorAction SilentlyContinue | Stop-Process -Force
+        $script:WasJobStopped = $true
+
+        # Non-blocking async stop so the WPF UI never freezes
+        try { $script:psInstance.BeginStop($null, $null) | Out-Null } catch {}
+
+        # If a Winget operation was running, terminate winget cleanly
+        if ($syncHash.Action -in @('Search', 'Installed', 'Install', 'Uninstall', 'Update', 'ShowDetails', 'UtilWingetRepair')) {
+            Get-Process -Name winget -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
     }
 })
 
@@ -3271,12 +3108,11 @@ $SearchBtn.Add_Click({
 
 $SearchBox.Add_KeyDown({
     if ($_.Key -eq 'Enter') {
-        # Prevent searching if offline
         if (-not $script:IsOnline) {
             [System.Windows.MessageBox]::Show("Search requires an active internet connection.", "Offline Mode", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning)
             return
         }
-        
+
         $query = $SearchBox.Text
         if (![string]::IsNullOrWhiteSpace($query)) {
             $DiscoverGrid.ItemsSource = $null
@@ -3291,7 +3127,6 @@ $AddToQueueBtn.Add_Click({
         return
     }
     foreach ($item in $DiscoverGrid.SelectedItems) {
-        # Check for duplicates before adding to the queue
         $exists = $false
         foreach ($q in $script:InstallQueue) {
             if ($q.Id -eq $item.Id) { $exists = $true; break }
@@ -3302,36 +3137,9 @@ $AddToQueueBtn.Add_Click({
     }
 })
 
-$AddTemplatesToQueueBtn.Add_Click({
-    $addedCount = 0
-    foreach ($chk in $TemplateCheckboxes) {
-        if ($chk.IsChecked) {
-            $tagData = $chk.Tag -split '\|'
-            $mgr = $tagData[0]
-            $id = $tagData[1]
-            $name = $chk.Content
-
-            $exists = $false
-            foreach ($q in $script:InstallQueue) {
-                if ($q.Id -eq $id) { $exists = $true; break }
-            }
-            if (-not $exists) {
-                $script:InstallQueue.Add([PSCustomObject]@{Name=$name; Id=$id; Version="Latest"; Manager=$mgr})
-                $addedCount++
-            }
-            # Uncheck it so the user knows it has been processed
-            $chk.IsChecked = $false
-        }
-    }
-    if ($addedCount -eq 0) {
-        [System.Windows.MessageBox]::Show("No new templates were added. Ensure you have checked items that aren't already in the queue below.", "No Items Added", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information)
-    }
-})
-
 $DiscoverGrid.Add_MouseDoubleClick({
     if ($DiscoverGrid.SelectedItem -ne $null) {
         $item = $DiscoverGrid.SelectedItem
-        # Check for duplicates before adding to the queue
         $exists = $false
         foreach ($q in $script:InstallQueue) {
             if ($q.Id -eq $item.Id) { $exists = $true; break }
@@ -3344,12 +3152,10 @@ $DiscoverGrid.Add_MouseDoubleClick({
 
 $RemoveFromQueueBtn.Add_Click({
     if ($QueueGrid.SelectedItems.Count -eq 0) { return }
-    # Copy to array to prevent modifying collection while iterating
     $toRemove = @($QueueGrid.SelectedItems)
     foreach ($item in $toRemove) {
-        $script:InstallQueue.Remove($item)
-        
-        # Keep checkboxes visually in sync if an item is removed manually
+        $script:InstallQueue.Remove($item) | Out-Null
+
         foreach ($chk in $TemplateCheckboxes) {
             $tagData = $chk.Tag -split '\|'
             if ($tagData[1] -eq $item.Id) {
@@ -3369,7 +3175,8 @@ $ExportQueueBtn.Add_Click({
     $dialog.Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*"
     $dialog.FileName = "Winget-Install-Queue.json"
     if ($dialog.ShowDialog() -eq $true) {
-        $script:InstallQueue | Select-Object Name, Id | ConvertTo-Json | Set-Content $dialog.FileName
+        $exportData = @($script:InstallQueue | Select-Object Name, Id, Version, Manager)
+        $exportData | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $dialog.FileName -Encoding UTF8
         [System.Windows.MessageBox]::Show("Install Queue exported successfully to $($dialog.FileName)")
     }
 })
@@ -3379,17 +3186,26 @@ $ImportQueueBtn.Add_Click({
     $dialog.Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*"
     if ($dialog.ShowDialog() -eq $true) {
         try {
-            # Force conversion to an array in case there is only 1 item in the JSON
-            $imported = @(Get-Content $dialog.FileName | ConvertFrom-Json)
+            $imported = @(Get-Content -LiteralPath $dialog.FileName -Raw -Encoding UTF8 | ConvertFrom-Json)
             $addedCount = 0
             foreach ($item in $imported) {
-                # Prevent duplicates
+                if ($null -eq $item -or [string]::IsNullOrWhiteSpace($item.Id) -or [string]::IsNullOrWhiteSpace($item.Name)) { continue }
                 $exists = $false
                 foreach ($q in $script:InstallQueue) { if ($q.Id -eq $item.Id) { $exists = $true; break } }
                 if (-not $exists) {
-                    $mgr = if ($item.Manager) { $item.Manager } else { "Winget" } # Fallback to Winget if standard exported queue
-                    $script:InstallQueue.Add([PSCustomObject]@{Name=$item.Name; Id=$item.Id; Version="Latest"; Manager=$mgr})
+                    $mgr = if ($item.PSObject.Properties['Manager'] -and -not [string]::IsNullOrWhiteSpace($item.Manager)) { $item.Manager } else { "Winget" }
+                    $ver = if ($item.PSObject.Properties['Version'] -and -not [string]::IsNullOrWhiteSpace($item.Version)) { $item.Version } else { "Latest" }
+                    $script:InstallQueue.Add([PSCustomObject]@{Name=$item.Name; Id=$item.Id; Version=$ver; Manager=$mgr})
                     $addedCount++
+
+                    # Keep matching Quick Template checkboxes visually in sync
+                    foreach ($chk in $TemplateCheckboxes) {
+                        $tagData = $chk.Tag -split '\|'
+                        if ($tagData[1] -eq $item.Id -and -not $chk.IsChecked) {
+                            $chk.IsChecked = $true
+                            break
+                        }
+                    }
                 }
             }
             [System.Windows.MessageBox]::Show("Successfully imported $addedCount new apps into the queue.")
@@ -3402,25 +3218,31 @@ $ImportQueueBtn.Add_Click({
 $InstallBtn.Add_Click({
     if ($script:InstallQueue.Count -gt 0) {
         $targets = @($script:InstallQueue | Select-Object Id, Manager, Name)
-        $msg = ""
-        $promptMsg = ""
-        if ($targets.Count -eq 1) { 
-            $msg = "Installing $($script:InstallQueue[0].Name)..." 
+
+        # Prompt explicitly if Chocolatey needs to be auto-installed
+        $needsChoco = @($targets | Where-Object { $_.Manager -eq 'Chocolatey' }).Count -gt 0
+        if ($needsChoco -and -not (Get-Command choco -ErrorAction SilentlyContinue)) {
+            $chocoPrompt = [System.Windows.MessageBox]::Show("One or more queued packages require Chocolatey, which is not currently installed.`n`nDownload and install Chocolatey automatically before installing queued packages?", "Chocolatey Required", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+            if ($chocoPrompt -ne 'Yes') { return }
+        }
+
+        if ($targets.Count -eq 1) {
+            $msg = "Installing $($script:InstallQueue[0].Name)..."
             $promptMsg = "Are you sure you want to install $($script:InstallQueue[0].Name)?"
-        } else { 
-            $msg = "Installing $($targets.Count) packages... Please wait." 
+        } else {
+            $msg = "Installing $($targets.Count) packages... Please wait."
             $promptMsg = "Are you sure you want to install $($targets.Count) packages?"
         }
-        
+
         $msgResult = [System.Windows.MessageBox]::Show($promptMsg, "Confirm Install", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
-        
+
         if ($msgResult -eq 'Yes') {
             $isAdmin = $AdminInstallCheck.IsChecked -eq $true
             $createRestore = $CreateRestorePointInstallCheck.IsChecked -eq $true
             Start-WingetJob -Action "Install" -Query "" -Id $targets -StatusMsg $msg -IsAdmin $isAdmin -CreateRestore $createRestore
         }
-    } else { 
-        [System.Windows.MessageBox]::Show("Please add packages to the install queue before clicking Install.") 
+    } else {
+        [System.Windows.MessageBox]::Show("Please add packages to the install queue before clicking Install.")
     }
 })
 
@@ -3453,6 +3275,26 @@ $DeselectAllInstalledBtn.Add_Click({
     }
 })
 
+function Get-SelectedInstalledApps {
+    $checked = [System.Collections.Generic.List[psobject]]::new()
+    if ($InstalledGrid.ItemsSource) {
+        foreach ($i in $InstalledGrid.ItemsSource) { if ($i.IsSelected) { $checked.Add($i) } }
+    }
+    if ($WindowsAppsGrid.ItemsSource) {
+        foreach ($i in $WindowsAppsGrid.ItemsSource) { if ($i.IsSelected) { $checked.Add($i) } }
+    }
+    if ($checked.Count -gt 0) { return @($checked) }
+
+    $highlighted = [System.Collections.Generic.List[psobject]]::new()
+    if ($InstalledGrid.SelectedItems -and $InstalledGrid.SelectedItems.Count -gt 0) {
+        foreach ($i in $InstalledGrid.SelectedItems) { $highlighted.Add($i) }
+    }
+    if ($WindowsAppsGrid.SelectedItems -and $WindowsAppsGrid.SelectedItems.Count -gt 0) {
+        foreach ($i in $WindowsAppsGrid.SelectedItems) { $highlighted.Add($i) }
+    }
+    return @($highlighted)
+}
+
 $SearchInstalledBox.Add_TextChanged({
     $filter = $SearchInstalledBox.Text
     if ($script:AllInstalledApps -ne $null) {
@@ -3461,97 +3303,59 @@ $SearchInstalledBox.Add_TextChanged({
         } else {
             $script:AllInstalledApps | Where-Object { $_.Name -like "*$filter*" -or $_.Id -like "*$filter*" }
         }
-        
-        # Split into two lists based on standard Windows Store / Appx / MSIX heuristics
-        $desktopApps = @($filtered | Where-Object { $_.Source -ne 'msstore' -and $_.Id -notmatch '_[a-zA-Z0-9]{13}$' -and $_.Id -notmatch '^MSIX\\' })
-        $windowsApps = @($filtered | Where-Object { $_.Source -eq 'msstore' -or $_.Id -match '_[a-zA-Z0-9]{13}$' -or $_.Id -match '^MSIX\\' })
-        
-        $InstalledGrid.ItemsSource = $desktopApps
-        $WindowsAppsGrid.ItemsSource = $windowsApps
+
+        $split = Split-InstalledApps -Apps $filtered
+        $InstalledGrid.ItemsSource = $split.DesktopApps
+        $WindowsAppsGrid.ItemsSource = $split.WindowsApps
     }
 })
 
 $UninstallBtn.Add_Click({
-    # Combine explicitly checked items + standard selection (if checked is empty)
-    $checked = @()
-    if ($InstalledGrid.ItemsSource) { $checked += @($InstalledGrid.ItemsSource | Where-Object { $_.IsSelected }) }
-    if ($WindowsAppsGrid.ItemsSource) { $checked += @($WindowsAppsGrid.ItemsSource | Where-Object { $_.IsSelected }) }
-    
-    # Use ArrayList to safely collect SelectedItems without += array rebuilding issues
-    $hlList = New-Object System.Collections.ArrayList
-    if ($InstalledGrid.SelectedItems -and $InstalledGrid.SelectedItems.Count -gt 0) {
-        foreach($i in $InstalledGrid.SelectedItems) { [void]$hlList.Add($i) }
-    }
-    if ($WindowsAppsGrid.SelectedItems -and $WindowsAppsGrid.SelectedItems.Count -gt 0) {
-        foreach($i in $WindowsAppsGrid.SelectedItems) { [void]$hlList.Add($i) }
-    }
-    $highlighted = @($hlList)
-    
-    # Prioritize Checkboxes if any are checked, otherwise use Highlighted rows
-    $finalSelection = @(if ($checked.Count -gt 0) { $checked } else { $highlighted })
-    
-    if ($finalSelection.Count -gt 0) { 
-        $targets = @($finalSelection | Select-Object -Unique Id, Manager, Name)
-        $msg = ""
-        $promptMsg = ""
-        if ($targets.Count -eq 1) { 
-            $msg = "Uninstalling $($targets[0].Name)..." 
+    $finalSelection = Get-SelectedInstalledApps
+
+    if ($finalSelection.Count -gt 0) {
+        $targets = @($finalSelection | Select-Object -Unique Id, Manager, Name, UninstallCommand)
+        if ($targets.Count -eq 1) {
+            $msg = "Uninstalling $($targets[0].Name)..."
             $promptMsg = "Are you sure you want to uninstall $($targets[0].Name)?"
-        } else { 
-            $msg = "Uninstalling $($targets.Count) packages... Please wait." 
+        } else {
+            $msg = "Uninstalling $($targets.Count) packages... Please wait."
             $promptMsg = "Are you sure you want to uninstall $($targets.Count) packages?"
         }
 
         $msgResult = [System.Windows.MessageBox]::Show($promptMsg, "Confirm Uninstall", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
-        
+
         if ($msgResult -eq 'Yes') {
-            # Save the selected app objects to the background syncHash so the scanner knows what to look for
             $syncHash.TargetApps = $finalSelection
             $createRestore = $CreateRestorePointUpdateCheck.IsChecked -eq $true
-            Start-WingetJob -Action "Uninstall" -Query "" -Id $targets -StatusMsg $msg -CreateRestore $createRestore
+            Start-WingetJob -Action "Uninstall" -Query "" -Id $targets -StatusMsg $msg -CreateRestore $createRestore -IsAdmin $isActualAdmin
         }
-    } else { 
-        [System.Windows.MessageBox]::Show("Please select at least one installed package to uninstall.") 
+    } else {
+        [System.Windows.MessageBox]::Show("Please select at least one installed package to uninstall.")
     }
 })
 
 $UpdateBtn.Add_Click({
-    $checked = @()
-    if ($InstalledGrid.ItemsSource) { $checked += @($InstalledGrid.ItemsSource | Where-Object { $_.IsSelected }) }
-    if ($WindowsAppsGrid.ItemsSource) { $checked += @($WindowsAppsGrid.ItemsSource | Where-Object { $_.IsSelected }) }
-    
-    # Use ArrayList to safely collect SelectedItems without += array rebuilding issues
-    $hlList = New-Object System.Collections.ArrayList
-    if ($InstalledGrid.SelectedItems -and $InstalledGrid.SelectedItems.Count -gt 0) {
-        foreach($i in $InstalledGrid.SelectedItems) { [void]$hlList.Add($i) }
-    }
-    if ($WindowsAppsGrid.SelectedItems -and $WindowsAppsGrid.SelectedItems.Count -gt 0) {
-        foreach($i in $WindowsAppsGrid.SelectedItems) { [void]$hlList.Add($i) }
-    }
-    $highlighted = @($hlList)
-    
-    $finalSelection = @(if ($checked.Count -gt 0) { $checked } else { $highlighted })
-    
-    if ($finalSelection.Count -gt 0) { 
+    $finalSelection = Get-SelectedInstalledApps
+
+    if ($finalSelection.Count -gt 0) {
         $targets = @($finalSelection | Select-Object -Unique Id, Manager, Name)
-        $msg = ""
-        $promptMsg = ""
-        if ($targets.Count -eq 1) { 
-            $msg = "Updating $($targets[0].Name)..." 
+        if ($targets.Count -eq 1) {
+            $msg = "Updating $($targets[0].Name)..."
             $promptMsg = "Are you sure you want to update $($targets[0].Name)?"
-        } else { 
-            $msg = "Updating $($targets.Count) packages... Please wait." 
+        } else {
+            $msg = "Updating $($targets.Count) packages... Please wait."
             $promptMsg = "Are you sure you want to update $($targets.Count) packages?"
         }
-        
+
         $msgResult = [System.Windows.MessageBox]::Show($promptMsg, "Confirm Update", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
-        
+
         if ($msgResult -eq 'Yes') {
             $createRestore = $CreateRestorePointUpdateCheck.IsChecked -eq $true
             Start-WingetJob -Action "Update" -Query "" -Id $targets -StatusMsg $msg -CreateRestore $createRestore
         }
-    } else { 
-        [System.Windows.MessageBox]::Show("Please select at least one package to update.") 
+    } else {
+        [System.Windows.MessageBox]::Show("Please select at least one package to update.")
     }
 })
 
@@ -3607,12 +3411,12 @@ $uninstallContextAction = {
     param($GridControl)
     $sel = $GridControl.SelectedItem
     if ($sel -ne $null) {
-        $targets = @($sel | Select-Object Id, Manager, Name)
+        $targets = @($sel | Select-Object Id, Manager, Name, UninstallCommand)
         $msgResult = [System.Windows.MessageBox]::Show("Are you sure you want to uninstall $($sel.Name)?", "Confirm Uninstall", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
         if ($msgResult -eq 'Yes') {
             $syncHash.TargetApps = @($sel)
             $createRestore = $CreateRestorePointUpdateCheck.IsChecked -eq $true
-            Start-WingetJob -Action "Uninstall" -Query "" -Id $targets -StatusMsg "Uninstalling $($sel.Name)..." -CreateRestore $createRestore
+            Start-WingetJob -Action "Uninstall" -Query "" -Id $targets -StatusMsg "Uninstalling $($sel.Name)..." -CreateRestore $createRestore -IsAdmin $isActualAdmin
         }
     }
 }
@@ -3733,46 +3537,87 @@ $UtilImportODBCBtn.Add_Click({
     $ofd.Filter = "Registry Files (*.reg)|*.reg|All Files (*.*)|*.*"
     $ofd.Multiselect = $true
     $ofd.Title = "Select the ODBC .reg backup files to import"
-    
+
     if ($ofd.ShowDialog() -eq $true) {
-        $files = $ofd.FileNames
+        $files = @($ofd.FileNames)
+        $invalidFiles = [System.Collections.Generic.List[string]]::new()
+        $nonOdbcWarnings = [System.Collections.Generic.List[string]]::new()
+
+        foreach ($f in $files) {
+            $check = Test-OdbcRegFile -FilePath $f
+            if (-not $check.IsValid) {
+                $invalidFiles.Add("$(Split-Path -Leaf $f): $($check.Error)")
+            } elseif (-not $check.IsOdbcOnly) {
+                $sampleKeys = ($check.NonOdbcKeys | Select-Object -First 3) -join "`n  - "
+                $nonOdbcWarnings.Add("$(Split-Path -Leaf $f):`n  - $sampleKeys")
+            }
+        }
+
+        if ($invalidFiles.Count -gt 0) {
+            [System.Windows.MessageBox]::Show("Invalid .reg file(s) selected:`n`n$($invalidFiles -join "`n")", "Invalid Registry File", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error)
+            return
+        }
+
+        if ($nonOdbcWarnings.Count -gt 0) {
+            $warnMsg = "WARNING: The following file(s) contain registry keys OUTSIDE of ODBC.INI:`n`n$($nonOdbcWarnings -join "`n`n")`n`nImporting unverified registry keys as Administrator can alter system settings. Continue anyway?"
+            $confirm = [System.Windows.MessageBox]::Show($warnMsg, "Non-ODBC Registry Keys Detected", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
+            if ($confirm -ne 'Yes') { return }
+        }
+
         Start-WingetJob -Action "UtilImportODBC" -Query $files -Id "" -StatusMsg "Importing ODBC Data Sources..."
     }
 })
+
+#endregion
+
+#region Window Lifecycle & Cleanup
 
 # --- Network Connection Check & Offline Restrictions ---
 function Test-InternetConnection {
     try {
         if (-not [System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) { return $false }
-        # Check internet quickly against a highly available Microsoft ping endpoint
-        $req = [System.Net.WebRequest]::Create("http://www.msftconnecttest.com/connecttest.txt")
-        $req.Timeout = 2500
-        $res = $req.GetResponse()
-        $res.Close()
-        return $true
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        foreach ($url in @("https://www.msftconnecttest.com/connecttest.txt", "http://www.msftconnecttest.com/connecttest.txt")) {
+            try {
+                $req = [System.Net.WebRequest]::Create($url)
+                $req.Timeout = 2500
+                $res = $req.GetResponse()
+                try { $res.Close() } finally { $res.Dispose() }
+                return $true
+            } catch {}
+        }
+        return $false
     } catch {
         return $false
     }
 }
 
-# Start Background Network Monitor (Continuously polls every 3 seconds safely in the background)
+# Start Background Network Monitor (Cooperative cancellation via $sync.StopPoller)
 $netPollerBlock = {
     param($sync)
-    while ($true) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    while (-not $sync.StopPoller) {
+        $online = $false
         try {
-            if (-not [System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) {
-                $sync.IsOnline = $false
-            } else {
-                $req = [System.Net.WebRequest]::Create("http://www.msftconnecttest.com/connecttest.txt")
-                $req.Timeout = 3000
-                $res = $req.GetResponse()
-                $res.Close()
-                $sync.IsOnline = $true
+            if ([System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) {
+                foreach ($url in @("https://www.msftconnecttest.com/connecttest.txt", "http://www.msftconnecttest.com/connecttest.txt")) {
+                    try {
+                        $req = [System.Net.WebRequest]::Create($url)
+                        $req.Timeout = 3000
+                        $res = $req.GetResponse()
+                        try { $res.Close() } finally { $res.Dispose() }
+                        $online = $true
+                        break
+                    } catch {}
+                }
             }
         } catch {
-            $sync.IsOnline = $false
+            $online = $false
         }
-        Start-Sleep -Seconds 3
+        $sync.IsOnline = $online
+        for ($s = 0; $s -lt 6 -and -not $sync.StopPoller; $s++) {
+            Start-Sleep -Milliseconds 500
+        }
     }
 }
 $script:netPollerPS = [PowerShell]::Create().AddScript($netPollerBlock).AddArgument($syncHash)
@@ -3783,8 +3628,7 @@ function Set-OfflineMode {
         $NetworkStatusText.Text = "Online"
         $NetworkStatusText.Foreground = "#73D96B"
         $NetworkStatusText.ToolTip = "Connected to the internet."
-        
-        # Re-enable UI elements if it was previously offline
+
         if (-not $script:WingetMissing) {
             $DiscoverTab.Header = "Discover / Install"
             $DiscoverTab.IsEnabled = $true
@@ -3792,102 +3636,108 @@ function Set-OfflineMode {
         }
         $SearchBtn.Content = "Search"
         $SearchBtn.IsEnabled = $true
-        
+
         $InstallBtn.Content = "Install Queued Packages"
         $InstallBtn.IsEnabled = $true
         $InstallBtn.Foreground = "#73D96B"
-        
+
         $UpdateBtn.Content = "Update Selected"
         $UpdateBtn.IsEnabled = $true
         $UpdateBtn.Foreground = "#6BA4FF"
-        
+
         $UpdateAllBtn.Content = "Update All Apps"
         $UpdateAllBtn.IsEnabled = $true
         $UpdateAllBtn.Foreground = "#73D96B"
-        
+
         $RefreshInstalledBtn.Content = "Load Installed & Check Updates"
-        
+
         $UtilInstallChocoBtn.Content = "Install Chocolatey"
         $UtilInstallChocoBtn.IsEnabled = $true -and $isActualAdmin
-        
+
         $UtilDriverBtn.Content = "Official Microsoft Drivers"
         $UtilDriverBtn.IsEnabled = $true -and $isActualAdmin
-        
+
         $UtilSDIOBtn.Content = "Snappy Driver Installer (SDIO)"
         $UtilSDIOBtn.IsEnabled = $true -and $isActualAdmin
-        
+
         $UtilWingetRepairBtn.Content = "Repair Winget Sources"
     } else {
         $NetworkStatusText.Text = "Offline Mode"
         $NetworkStatusText.Foreground = "#FF6B6B"
         $NetworkStatusText.ToolTip = "No internet connection detected. Online features are disabled."
-        
-        # Disable Online Features and Append "(Offline)"
+
         $DiscoverTab.Header = "Discover (Offline)"
         $DiscoverTab.IsEnabled = $false
-        
-        # If the user is currently on the Discover tab when offline hits, switch to Installed tab
+
         if ($MainTabs.SelectedItem -eq $DiscoverTab -or $MainTabs.SelectedIndex -eq 0) {
             $MainTabs.SelectedIndex = 1
         }
-        
+
         $SearchBtn.Content = "Search (Offline)"
         $SearchBtn.IsEnabled = $false
-        
+
         $InstallBtn.Content = "Install Queued (Offline)"
         $InstallBtn.IsEnabled = $false
         $InstallBtn.Foreground = "#888888"
-        
+
         $UpdateBtn.Content = "Update Selected (Offline)"
         $UpdateBtn.IsEnabled = $false
         $UpdateBtn.Foreground = "#888888"
-        
+
         $UpdateAllBtn.Content = "Update All (Offline)"
         $UpdateAllBtn.IsEnabled = $false
         $UpdateAllBtn.Foreground = "#888888"
-        
+
         $RefreshInstalledBtn.Content = "Load Installed (Offline)"
-        
+
         $UtilInstallChocoBtn.Content = "Install Chocolatey (Offline)"
         $UtilInstallChocoBtn.IsEnabled = $false
-        
+
         $UtilDriverBtn.Content = "Official MS Drivers (Offline)"
         $UtilDriverBtn.IsEnabled = $false
-        
+
         $UtilSDIOBtn.Content = "Snappy Driver (Offline)"
         $UtilSDIOBtn.IsEnabled = $false
-        
+
         $UtilWingetRepairBtn.Content = "Repair Winget Sources (Offline)"
         $UtilWingetRepairBtn.IsEnabled = $false
     }
 }
 
-# --- Auto-Load Installed Apps on Startup ---
+# --- Auto-Load Installed Apps on Startup (Non-Blocking) ---
 $Window.Add_Loaded({
-    $timer.Start() # Ensure the global UI timer starts immediately and runs continuously
-    Read-OptimizeStates # Read initial privacy, custom, and performance states
-    
-    # Initial synchronous check so UI loads correctly before poller kicks in
-    $script:IsOnline = Test-InternetConnection
-    $syncHash.IsOnline = $script:IsOnline
-    Set-OfflineMode  # Check network and apply UI changes
-    
-    # Switch to 'Installed & Updates' tab automatically if starting in Offline Mode
+    $timer.Start()
+    Read-OptimizeStates
+
+    # Avoid blocking the WPF UI thread on startup; reflect NIC state immediately while background poller verifies internet
+    $script:IsOnline = [System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()
+    Set-OfflineMode
+
     if (-not $script:IsOnline) {
         $MainTabs.SelectedIndex = 1
     }
-    
+
     $loadMsg = if ($script:IsOnline) { "Loading installed packages and checking for updates... This might take a moment." } else { "Loading installed packages locally (Offline Mode)..." }
-    Start-WingetJob -Action "Installed" -Query "" -Id "" -StatusMsg $loadMsg
+    Start-WingetJob -Action "Installed" -Query "" -Id "" -StatusMsg $loadMsg -IsAdmin $isActualAdmin
 })
 
 # 6. Show the Window and clean up when closed
 $Window.ShowDialog() | Out-Null
 
-# Cleanup memory once the window is closed
-if ($script:netPollerPS) {
-    $script:netPollerPS.Stop()
-    $script:netPollerPS.Dispose()
+# Clean shutdown of timers, running jobs, and background runspaces
+try { $timer.Stop() } catch {}
+$syncHash.StopPoller = $true
+
+if ($script:psInstance) {
+    try { $script:psInstance.BeginStop($null, $null) | Out-Null } catch {}
+    try { $script:psInstance.Dispose() } catch {}
 }
-$runspace.Close()
-$runspace.Dispose()
+if ($script:netPollerPS) {
+    try { $script:netPollerPS.BeginStop($null, $null) | Out-Null } catch {}
+    try { $script:netPollerPS.Dispose() } catch {}
+}
+if ($script:runspace) {
+    try { $script:runspace.Close() } catch {}
+    try { $script:runspace.Dispose() } catch {}
+}
+#endregion
