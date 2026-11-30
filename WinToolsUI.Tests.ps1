@@ -1,0 +1,164 @@
+$ErrorActionPreference = 'Stop'
+
+$scriptPath = Join-Path $PSScriptRoot 'WinToolsUI.ps1'
+$passed = 0
+$failed = 0
+
+function Assert-Test {
+    param([string]$Name, [scriptblock]$Check)
+    try {
+        $ok = & $Check
+        if ($ok) {
+            Write-Host "[PASS] $Name" -ForegroundColor Green
+            $script:passed++
+        } else {
+            Write-Host "[FAIL] $Name" -ForegroundColor Red
+            $script:failed++
+        }
+    } catch {
+        Write-Host "[FAIL] $Name -> $($_.Exception.Message)" -ForegroundColor Red
+        $script:failed++
+    }
+}
+
+Write-Host "=== WinToolsUI Optimize & Customize Verification Suite ===" -ForegroundColor Cyan
+
+# 1. PowerShell 5.1 AST Syntax Check
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+Assert-Test "PowerShell AST parses WinToolsUI.ps1 with zero syntax errors" {
+    if ($parseErrors.Count -gt 0) {
+        $parseErrors | ForEach-Object { Write-Host "  Line $($_.Extent.StartLineNumber): $($_.Message)" -ForegroundColor Yellow }
+        return $false
+    }
+    return $true
+}
+
+# 2. Extract and load pure helper functions (everything before '#region Bootstrap & Pre-Flight Checks')
+$rawScript = [System.IO.File]::ReadAllText($scriptPath, [System.Text.Encoding]::UTF8)
+$splitMarker = '#region Bootstrap & Pre-Flight Checks'
+$idx = $rawScript.IndexOf($splitMarker)
+if ($idx -lt 0) { throw "Could not locate '$splitMarker' in WinToolsUI.ps1" }
+$pureCode = $rawScript.Substring(0, $idx)
+Invoke-Expression $pureCode
+
+# 3. Headless WPF XAML Load & Control Name Verification
+Assert-Test "WPF XAML parses cleanly and contains all Optimize tab controls" {
+    Add-Type -AssemblyName PresentationFramework
+    $xamlMatch = [regex]::Match($rawScript, '\[xml\]\$xaml\s*=\s*@"\s*([\s\S]*?)\r?\n"@')
+    if (-not $xamlMatch.Success) { throw "Could not locate XAML block in WinToolsUI.ps1" }
+    [xml]$xamlXml = $xamlMatch.Groups[1].Value
+    $reader = New-Object System.Xml.XmlNodeReader $xamlXml
+    $win = [Windows.Markup.XamlReader]::Load($reader)
+    $requiredNames = @(
+        'OptimizeSearchBox','OptimizeSearchClearBtn','OptimizeFilterCombo',
+        'BtnOptExport','BtnOptImport','BtnOptRestartExplorer',
+        'BtnOptWinhanceRec','BtnOptResetCat','BtnPrivacyMinimal','BtnPrivacyStandard','BtnPrivacyMaximal',
+        'OptimizeAdminWarning','OptimizeSidebarPanel','OptimizeCatTitle','OptimizeCatDesc','OptimizeCatCount',
+        'OptimizeSettingsScroll','OptimizeSettingsPanel','OptimizePendingLabel',
+        'CreateRestorePointOptimizeCheck','DiscardOptimizeBtn','RefreshOptimizeBtn','ApplyOptimizeBtn'
+    )
+    foreach ($n in $requiredNames) {
+        if ($null -eq $win.FindName($n)) { throw "Missing XAML control: $n" }
+    }
+    return $true
+}
+
+# 4. Catalog Integrity Tests
+$cat = Get-OptimizeCatalog -ForceReload
+Assert-Test "Catalog loads 507 settings (493 Winhance v26.11.27 + 14 O&O) with zero duplicate IDs" {
+    ($cat.Version -eq '26.11.27') -and ($cat.Settings.Count -eq 507) -and ($cat.ById.Count -eq 507)
+}
+
+Assert-Test "All 12 Optimize & Customize categories are populated" {
+    $cats = Get-OptimizeCategoryDefinitions
+    if ($cats.Count -ne 12) { return $false }
+    foreach ($c in $cats) {
+        if (-not $cat.ByFeature.ContainsKey($c.Id) -or $cat.ByFeature[$c.Id].Count -eq 0) {
+            throw "Empty category: $($c.Id)"
+        }
+    }
+    return $true
+}
+
+Assert-Test "All 14 preserved WinToolsUI O&O privacy settings exist in catalog" {
+    $ooIds = @(
+        'oo-app-camera','oo-app-mic','oo-app-account-info','oo-app-contacts',
+        'oo-app-calendar','oo-app-email','oo-app-call-history','oo-app-tasks',
+        'oo-app-messages','oo-defender-telemetry','oo-smartscreen','oo-ceip',
+        'oo-handwriting','oo-edge-search-ads'
+    )
+    foreach ($id in $ooIds) {
+        if (-not $cat.ById.ContainsKey($id)) { throw "Missing O&O setting: $id" }
+    }
+    return $true
+}
+
+# 5. OS Build Availability & Win10/Win11 Matrix Resolution
+Assert-Test "OS matrix resolution selects m10 on Win10 (19045) and m on Win11 (26100)" {
+    $withWin10 = $cat.Settings | Where-Object { $null -ne $_.PSObject.Properties['m10'] -and $null -ne $_.m10 } | Select-Object -First 1
+    if ($null -eq $withWin10) { return $false }
+    $m10 = Resolve-OptimizeSettingMatrix -Setting $withWin10 -Build 19045
+    $m11 = Resolve-OptimizeSettingMatrix -Setting $withWin10 -Build 26100
+    return ([object]::ReferenceEquals($m10, $withWin10.m10) -and [object]::ReferenceEquals($m11, $withWin10.m))
+}
+
+# 6. Registry Path Conversion, Cell Parsing & Value Comparers
+Assert-Test "ConvertTo-PSRegistryPath normalizes HKCU/HKLM/HKCR/HKU paths" {
+    (ConvertTo-PSRegistryPath 'HKEY_CURRENT_USER\Software\Test') -eq 'HKCU:\Software\Test' -and
+    (ConvertTo-PSRegistryPath 'HKEY_LOCAL_MACHINE\SYSTEM\Test') -eq 'HKLM:\SYSTEM\Test' -and
+    (ConvertTo-PSRegistryPath 'HKEY_CLASSES_ROOT\*\shell') -eq 'Registry::HKEY_CLASSES_ROOT\*\shell'
+}
+
+Assert-Test "Parse-OptimizeCellSpec & Compare-OptimizeRegistryValue handle DWord, -1/0xFFFFFFFF, Binary, Delete, and (or not set)" {
+    $s1 = Parse-OptimizeCellSpec '1 (or not set)'
+    $s2 = Parse-OptimizeCellSpec 'deletes value'
+    $s3 = Parse-OptimizeCellSpec 'deletes key'
+    $s4 = Parse-OptimizeCellSpec '4294967295'
+    $s5 = Parse-OptimizeCellSpec '01 0A FF'
+
+    $ok1 = Compare-OptimizeRegistryValue -ActualValue $null -ValueExists $false -KeyExists $true -ValueType 'DWord' -Spec $s1
+    $ok2 = Compare-OptimizeRegistryValue -ActualValue $null -ValueExists $false -KeyExists $true -ValueType 'DWord' -Spec $s2
+    $ok3 = Compare-OptimizeRegistryValue -ActualValue $null -ValueExists $false -KeyExists $false -ValueType 'None' -Spec $s3
+    $ok4 = Compare-OptimizeRegistryValue -ActualValue (-1) -ValueExists $true -KeyExists $true -ValueType 'DWord' -Spec $s4
+    $ok5 = Compare-OptimizeRegistryValue -ActualValue ([byte[]]@(0x01,0x0A,0xFF)) -ValueExists $true -KeyExists $true -ValueType 'Binary' -Spec $s5
+    return ($ok1 -and $ok2 -and $ok3 -and $ok4 -and $ok5)
+}
+
+# 7. Diff-Only Plan Verification (Bug #1 Regression Test)
+Assert-Test "Get-OptimizeDiffPlan emits ONLY modified settings and ignores unchanged ones" {
+    $cur = @{ 'theme-mode-apps' = 'Off'; 'theme-mode-system' = 'Off'; 'privacy-diagnostics' = 'Off' }
+    $pend = @{ 'theme-mode-apps' = 'Off'; 'theme-mode-system' = 'On' }
+    $plan = Get-OptimizeDiffPlan -CurrentStates $cur -PendingChanges $pend -Build 22631
+    return ($plan.Count -eq 1 -and $plan[0].Id -eq 'theme-mode-system' -and $plan[0].NewValue -eq 'On')
+}
+
+# 8. Privacy Templates Integrity
+Assert-Test "Privacy Templates (Minimal, Standard, Maximal) reference valid catalog IDs and options" {
+    foreach ($tplName in @('Minimal', 'Standard', 'Maximal')) {
+        $tpl = Get-OptimizePrivacyTemplateIds -Template $tplName
+        if ($tpl.Count -lt 10) { throw "Template $tplName too small ($($tpl.Count))" }
+        foreach ($k in $tpl.Keys) {
+            if (-not $cat.ById.ContainsKey($k)) { throw "Template $tplName references unknown ID: $k" }
+        }
+    }
+    return $true
+}
+
+# 9. Job Conflict Group Verification
+Assert-Test "ScanOptimizeStates runs in 'None' conflict group (non-blocking)" {
+    (Get-JobConflictGroup -Action 'ScanOptimizeStates') -eq 'None'
+}
+
+# 10. Live Read-Only State Detection Smoke Test
+Assert-Test "Live read-only state detection works across Registry, PowerPlan, and ScheduledTask" {
+    $pCache = Get-ActivePowerSettingsCache
+    $tCache = Get-ScheduledTasksStateCache
+    $stTheme = Get-OptimizeSettingState -Setting $cat.ById['theme-mode-apps'] -PowerCache $pCache -TaskCache $tCache
+    $stPlan  = Get-OptimizeSettingState -Setting $cat.ById['power-plan-selection'] -PowerCache $pCache -TaskCache $tCache
+    return ($null -ne $stTheme -and $null -ne $stPlan)
+}
+
+Write-Host "`n=== Results: $passed passed, $failed failed ===" -ForegroundColor $(if ($failed -eq 0) { 'Green' } else { 'Red' })
+if ($failed -gt 0) { exit 1 }

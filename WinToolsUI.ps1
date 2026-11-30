@@ -375,203 +375,1411 @@ function Get-SafeLeftoverPaths {
 
 #endregion
 
-#region Data-Driven Optimize Registry Table
+#region Optimize & Customize Catalog Engine (Winhance v26.11.27 + O&O)
 
-function Get-OptimizeRegistryMap {
+$script:OptimizeCatalogCache = $null
+
+function Get-OptimizeCategoryDefinitions {
     return @(
-        # --- CUSTOMIZATION ---
-        @{ Key = 'DarkSystem';          Control = 'ChkDarkSystem';          Category = 'Customization'; Label = 'Dark Mode for Windows';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'SystemUsesLightTheme'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'DarkApps';            Control = 'ChkDarkApps';            Category = 'Customization'; Label = 'Dark Mode for Apps';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'AppsUseLightTheme'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'DisableTransparency'; Control = 'ChkDisableTransparency'; Category = 'Customization'; Label = 'Disable Transparency Effects';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'EnableTransparency'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'TaskbarAccent';       Control = 'ChkTaskbarAccent';       Category = 'Customization'; Label = 'Taskbar Accent Color';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'; Name = 'ColorPrevalence'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'TitlebarAccent';      Control = 'ChkTitlebarAccent';      Category = 'Customization'; Label = 'Titlebar Accent Color';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\DWM'; Name = 'ColorPrevalence'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'TaskbarLeft';         Control = 'ChkTaskbarLeft';         Category = 'Customization'; Label = 'Align Taskbar Left';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'TaskbarAl'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'HideSearch';          Control = 'ChkHideSearch';          Category = 'Customization'; Label = 'Hide Taskbar Search';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search'; Name = 'SearchboxTaskbarMode'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'HideTaskView';        Control = 'ChkHideTaskView';        Category = 'Customization'; Label = 'Hide Task View Button';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'ShowTaskViewButton'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'HideChat';            Control = 'ChkHideChat';            Category = 'Customization'; Label = 'Hide Chat Button';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'TaskbarMn'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'StartMorePins';       Control = 'ChkStartMorePins';       Category = 'Customization'; Label = 'Start Menu More Pins';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_Layout'; Type = 'DWord'; On = 1; Off = $null }) }
-        @{ Key = 'StartHideRecentApps'; Control = 'ChkStartHideRecentApps'; Category = 'Customization'; Label = 'Hide Recently Added Apps';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'HideRecentlyAddedApps'; Type = 'DWord'; On = 1; Off = $null }) }
-        @{ Key = 'StartHideMostUsed';   Control = 'ChkStartHideMostUsed';   Category = 'Customization'; Label = 'Hide Most Used Apps';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'ShowOrHideMostUsedApps'; Type = 'DWord'; On = 2; Off = $null }) }
-        @{ Key = 'StartHideRecentDocs'; Control = 'ChkStartHideRecentDocs'; Category = 'Customization'; Label = 'Hide Recommended/Recent Files';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackDocs'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'ExpHidden';           Control = 'ChkExpHidden';           Category = 'Customization'; Label = 'Show Hidden Files';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Hidden'; Type = 'DWord'; On = 1; Off = 2 }) }
-        @{ Key = 'ExpExt';              Control = 'ChkExpExt';              Category = 'Customization'; Label = 'Show File Extensions';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'HideFileExt'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'ExpThisPC';           Control = 'ChkExpThisPC';           Category = 'Customization'; Label = 'Open Explorer to This PC';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'LaunchTo'; Type = 'DWord'; On = 1; Off = 2 }) }
-        @{ Key = 'ExpCompact';          Control = 'ChkExpCompact';          Category = 'Customization'; Label = 'Explorer Compact View';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'UseCompactMode'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'ExpClassicMenu';      Control = 'ChkExpClassicMenu';      Category = 'Customization'; Label = 'Classic Context Menu';
-           Mode = 'ClassicMenuKey'; KeyPath = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}'; Entries = @() }
-
-        # --- PRIVACY & ADS ---
-        @{ Key = 'Telemetry';     Control = 'ChkTelemetry';     Category = 'Privacy'; Label = 'Disabling Windows Telemetry (DiagTrack)';
-           Entries = @(
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'; Name = 'AllowTelemetry'; Type = 'DWord'; On = 0; Off = 3 },
-               @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\DiagTrack'; Name = 'Start'; Type = 'DWord'; On = 4; Off = 2 }
-           ) }
-        @{ Key = 'Activity';      Control = 'ChkActivity';      Category = 'Privacy'; Label = 'Disabling Activity History';
-           Entries = @(
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'EnableActivityFeed'; Type = 'DWord'; On = 0; Off = 1 },
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'PublishUserActivities'; Type = 'DWord'; On = 0; Off = 1 }
-           ) }
-        @{ Key = 'TailoredExp';   Control = 'ChkTailoredExp';   Category = 'Privacy'; Label = 'Disabling Tailored Experiences';
-           Entries = @(@{ Path = 'HKCU:\Software\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableTailoredExperiencesWithDiagnosticData'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'StartAds';      Control = 'ChkStartAds';      Category = 'Privacy'; Label = 'Disabling Start Menu Suggested Apps';
-           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SubscribedContent-338388Enabled'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'LockScreenAds'; Control = 'ChkLockScreenAds'; Category = 'Privacy'; Label = 'Disabling Lock Screen Tips';
-           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SubscribedContent-338387Enabled'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'ExplorerAds';   Control = 'ChkExplorerAds';   Category = 'Privacy'; Label = 'Disabling File Explorer Notifications';
-           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'ShowSyncProviderNotifications'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'WelcomeExp';    Control = 'ChkWelcomeExp';    Category = 'Privacy'; Label = 'Disabling Windows Welcome Experience';
-           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'SubscribedContent-310093Enabled'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'AdId';          Control = 'ChkAdId';          Category = 'Privacy'; Label = 'Disabling Advertising ID';
-           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo'; Name = 'Enabled'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'Consumer';      Control = 'ChkConsumer';      Category = 'Privacy'; Label = 'Disabling Windows Consumer Features';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableWindowsConsumerFeatures'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'WER';           Control = 'ChkWER';           Category = 'Privacy'; Label = 'Disabling Windows Error Reporting';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting'; Name = 'Disabled'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'Feedback';      Control = 'ChkFeedback';      Category = 'Privacy'; Label = 'Disabling Feedback Prompts';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'; Name = 'DoNotShowFeedbackNotifications'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'BingSearch';    Control = 'ChkBingSearch';    Category = 'Privacy'; Label = 'Disabling Bing Web Search in Start Menu';
-           Entries = @(@{ Path = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'DisableSearchBoxSuggestions'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'Copilot';       Control = 'ChkCopilot';       Category = 'Privacy'; Label = 'Disabling Windows Copilot & AI Features';
-           Entries = @(@{ Path = 'HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot'; Name = 'TurnOffWindowsCopilot'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'Widgets';       Control = 'ChkWidgets';       Category = 'Privacy'; Label = 'Disabling Taskbar Widgets / News & Interests';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh'; Name = 'AllowNewsAndInterests'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'WifiSense';     Control = 'ChkWifiSense';     Category = 'Privacy'; Label = 'Disabling Wi-Fi Sense';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config'; Name = 'AutoConnectAllowedOEM'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'Location';      Control = 'ChkLocation';      Category = 'Privacy'; Label = 'Disabling System-wide Location Services';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors'; Name = 'DisableLocation'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'AppLaunch';     Control = 'ChkAppLaunch';     Category = 'Privacy'; Label = 'Disabling App Launch Tracking';
-           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackProgs'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'Language';      Control = 'ChkLanguage';      Category = 'Privacy'; Label = 'Disabling Language List Website Access';
-           Entries = @(@{ Path = 'HKCU:\Control Panel\International\User Profile'; Name = 'HttpAcceptLanguageOptOut'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'Speech';        Control = 'ChkSpeech';        Category = 'Privacy'; Label = 'Disabling Online Speech Recognition';
-           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy'; Name = 'HasAccepted'; Type = 'DWord'; On = 0; Off = 1 }) }
-        @{ Key = 'Workplace';     Control = 'ChkWorkplace';     Category = 'Privacy'; Label = 'Blocking Workplace Join Prompts';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WorkplaceJoin'; Name = 'BlockAADWorkplaceJoin'; Type = 'DWord'; On = 1; Off = $null }) }
-        @{ Key = 'OneDrive';      Control = 'ChkOneDrive';      Category = 'Privacy'; Label = 'Disabling OneDrive Automatic Folder Backups';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\OneDrive'; Name = 'KFMBlockOptIn'; Type = 'DWord'; On = 1; Off = $null }) }
-        @{ Key = 'BitLocker';     Control = 'ChkBitLocker';     Category = 'Privacy'; Label = 'Preventing BitLocker Auto-Encryption';
-           Entries = @(@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker'; Name = 'PreventDeviceEncryption'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'Maintenance';   Control = 'ChkMaintenance';   Category = 'Privacy'; Label = 'Disabling Automatic System Maintenance';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance'; Name = 'MaintenanceDisabled'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'RemoteAssist';  Control = 'ChkRemoteAssist';  Category = 'Privacy'; Label = 'Disabling Remote Assistance Connections';
-           Entries = @(@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance'; Name = 'fAllowToGetHelp'; Type = 'DWord'; On = 0; Off = 1 }) }
-
-        # --- ADVANCED PRIVACY (O&O) ---
-        @{ Key = 'AppCamera';         Control = 'ChkAppCamera';         Category = 'Privacy'; Label = 'Denying Apps Access to Camera';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessCamera'; Type = 'DWord'; On = 2; Off = $null }) }
-        @{ Key = 'AppMic';            Control = 'ChkAppMic';            Category = 'Privacy'; Label = 'Denying Apps Access to Microphone';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessMicrophone'; Type = 'DWord'; On = 2; Off = $null }) }
-        @{ Key = 'AppAccountInfo';    Control = 'ChkAppAccountInfo';    Category = 'Privacy'; Label = 'Denying Apps Access to Account Info';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessAccountInfo'; Type = 'DWord'; On = 2; Off = $null }) }
-        @{ Key = 'AppContacts';       Control = 'ChkAppContacts';       Category = 'Privacy'; Label = 'Denying Apps Access to Contacts';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessContacts'; Type = 'DWord'; On = 2; Off = $null }) }
-        @{ Key = 'AppCalendar';       Control = 'ChkAppCalendar';       Category = 'Privacy'; Label = 'Denying Apps Access to Calendar';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessCalendar'; Type = 'DWord'; On = 2; Off = $null }) }
-        @{ Key = 'AppEmail';          Control = 'ChkAppEmail';          Category = 'Privacy'; Label = 'Denying Apps Access to Email';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessEmail'; Type = 'DWord'; On = 2; Off = $null }) }
-        @{ Key = 'AppCallHistory';    Control = 'ChkAppCallHistory';    Category = 'Privacy'; Label = 'Denying Apps Access to Call History';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessCallHistory'; Type = 'DWord'; On = 2; Off = $null }) }
-        @{ Key = 'AppTasks';          Control = 'ChkAppTasks';          Category = 'Privacy'; Label = 'Denying Apps Access to Tasks';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessTasks'; Type = 'DWord'; On = 2; Off = $null }) }
-        @{ Key = 'AppMessages';       Control = 'ChkAppMessages';       Category = 'Privacy'; Label = 'Denying Apps Access to Messages';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsAccessMessaging'; Type = 'DWord'; On = 2; Off = $null }) }
-        @{ Key = 'DefenderTelemetry'; Control = 'ChkDefenderTelemetry'; Category = 'Privacy'; Label = 'Disabling Windows Defender Telemetry (Spynet)';
-           Entries = @(
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet'; Name = 'SpynetReporting'; Type = 'DWord'; On = 0; Off = $null },
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet'; Name = 'SubmitSamplesConsent'; Type = 'DWord'; On = 2; Off = $null }
-           ) }
-        @{ Key = 'SmartScreen';       Control = 'ChkSmartScreen';       Category = 'Privacy'; Label = 'Disabling SmartScreen Filter';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'EnableSmartScreen'; Type = 'DWord'; On = 0; Off = $null }) }
-        @{ Key = 'P2PUpdate';         Control = 'ChkP2PUpdate';         Category = 'Privacy'; Label = 'Disabling Windows Update Peer-to-Peer';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'; Name = 'DODownloadMode'; Type = 'DWord'; On = 0; Off = $null }) }
-        @{ Key = 'Cortana';           Control = 'ChkCortana';           Category = 'Privacy'; Label = 'Disabling Cortana';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'; Name = 'AllowCortana'; Type = 'DWord'; On = 0; Off = $null }) }
-        @{ Key = 'CEIP';              Control = 'ChkCEIP';              Category = 'Privacy'; Label = 'Disabling Customer Experience Improvement Program';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows'; Name = 'CEIPEnable'; Type = 'DWord'; On = 0; Off = $null }) }
-        @{ Key = 'Handwriting';       Control = 'ChkHandwriting';       Category = 'Privacy'; Label = 'Disabling Typing and Inking Telemetry';
-           Entries = @(
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\TabletPC'; Name = 'PreventHandwritingDataSharing'; Type = 'DWord'; On = 1; Off = $null },
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\InputPersonalization'; Name = 'AllowInputPersonalization'; Type = 'DWord'; On = 0; Off = $null },
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\InputPersonalization'; Name = 'RestrictImplicitTextCollection'; Type = 'DWord'; On = 1; Off = $null }
-           ) }
-        @{ Key = 'AutoDriverUpdate';  Control = 'ChkAutoDriverUpdate';  Category = 'Privacy'; Label = 'Disabling Automatic Driver Updates';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'ExcludeWUDriversInQualityUpdate'; Type = 'DWord'; On = 1; Off = $null }) }
-        @{ Key = 'EdgeTelemetry';     Control = 'ChkEdgeTelemetry';     Category = 'Privacy'; Label = 'Disabling Microsoft Edge Telemetry';
-           Entries = @(
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'DiagnosticData'; Type = 'DWord'; On = 0; Off = $null },
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'SendSiteInfoToImproveServices'; Type = 'DWord'; On = 0; Off = $null }
-           ) }
-        @{ Key = 'EdgeCopilot';       Control = 'ChkEdgeCopilot';       Category = 'Privacy'; Label = 'Disabling Microsoft Edge Copilot & Sidebar';
-           Entries = @(@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'HubsSidebarEnabled'; Type = 'DWord'; On = 0; Off = $null }) }
-        @{ Key = 'EdgeSearchAds';     Control = 'ChkEdgeSearchAds';     Category = 'Privacy'; Label = 'Disabling Microsoft Edge Search Suggestions';
-           Entries = @(
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'SearchSuggestEnabled'; Type = 'DWord'; On = 0; Off = $null },
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'ResolveNavigationErrorsUseWebService'; Type = 'DWord'; On = 0; Off = $null }
-           ) }
-
-        # --- PERFORMANCE & GAMING ---
-        @{ Key = 'GameMode';          Control = 'ChkGameMode';          Category = 'Performance'; Label = 'Enabling Windows Game Mode';
-           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\GameBar'; Name = 'AutoGameModeEnabled'; Type = 'DWord'; On = 1; Off = 0 }) }
-        @{ Key = 'CpuPriority';       Control = 'ChkCpuPriority';       Category = 'Performance'; Label = 'Optimizing CPU/GPU Priority & Responsiveness';
-           Entries = @(
-               @{ Path = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games'; Name = 'Priority'; Type = 'DWord'; On = 6; Off = 2 },
-               @{ Path = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games'; Name = 'Scheduling Category'; Type = 'String'; On = 'High'; Off = 'Medium' },
-               @{ Path = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games'; Name = 'GPU Priority'; Type = 'DWord'; On = 8; Off = 2 },
-               @{ Path = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'; Name = 'SystemResponsiveness'; Type = 'DWord'; On = 10; Off = 20 }
-           ) }
-        @{ Key = 'HwSchMode';         Control = 'ChkHwSchMode';         Category = 'Performance'; Label = 'Enabling Hardware-Accelerated GPU Scheduling';
-           Entries = @(@{ Path = 'HKLM:\System\CurrentControlSet\Control\GraphicsDrivers'; Name = 'HwSchMode'; Type = 'DWord'; On = 2; Off = 1 }) }
-        @{ Key = 'FSO';               Control = 'ChkFSO';               Category = 'Performance'; Label = 'Disabling Fullscreen Optimizations';
-           Entries = @(@{ Path = 'HKCU:\System\GameConfigStore'; Name = 'GameDVR_FSEBehaviorMode'; Type = 'DWord'; On = 2; Off = 0 }) }
-        @{ Key = 'GameDVR';           Control = 'ChkGameDVR';           Category = 'Performance'; Label = 'Disabling Xbox Game DVR & Game Bar';
-           Entries = @(
-               @{ Path = 'HKCU:\System\GameConfigStore'; Name = 'GameDVR_Enabled'; Type = 'DWord'; On = 0; Off = 1 },
-               @{ Path = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\GameConfigStore'; Name = 'GameDVR_Enabled'; Type = 'DWord'; On = 0; Off = 1 },
-               @{ Path = 'HKLM:\Software\Policies\Microsoft\Windows\GameDVR'; Name = 'AllowGameDVR'; Type = 'DWord'; On = 0; Off = $null },
-               @{ Path = 'HKCU:\Software\Microsoft\GameBar'; Name = 'UseNexusForGameBarEnabled'; Type = 'DWord'; On = 0; Off = 1 },
-               @{ Path = 'HKCU:\Software\Microsoft\GameBar'; Name = 'ShowStartupPanel'; Type = 'DWord'; On = 0; Off = 1 }
-           ) }
-        @{ Key = 'MouseAccel';        Control = 'ChkMouseAccel';        Category = 'Performance'; Label = 'Disabling Enhance Pointer Precision';
-           Entries = @(
-               @{ Path = 'HKCU:\Control Panel\Mouse'; Name = 'MouseSpeed'; Type = 'String'; On = '0'; Off = '1' },
-               @{ Path = 'HKCU:\Control Panel\Mouse'; Name = 'MouseThreshold1'; Type = 'String'; On = '0'; Off = '6' },
-               @{ Path = 'HKCU:\Control Panel\Mouse'; Name = 'MouseThreshold2'; Type = 'String'; On = '0'; Off = '10' }
-           ) }
-        @{ Key = 'MenuDelay';         Control = 'ChkMenuDelay';         Category = 'Performance'; Label = 'Disabling Menu Show Delay';
-           Entries = @(@{ Path = 'HKCU:\Control Panel\Desktop'; Name = 'MenuShowDelay'; Type = 'String'; On = '0'; Off = '400' }) }
-        @{ Key = 'StartupDelay';      Control = 'ChkStartupDelay';      Category = 'Performance'; Label = 'Disabling Startup Delay for Apps';
-           Entries = @(@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize'; Name = 'StartupDelayInMSec'; Type = 'DWord'; On = 0; Off = $null }) }
-        @{ Key = 'BackgroundApps';    Control = 'ChkBackgroundApps';    Category = 'Performance'; Label = 'Disabling Apps Running in Background';
-           Entries = @(
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsRunInBackground'; Type = 'DWord'; On = 2; Off = $null },
-               @{ Path = 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsRunInBackground'; Type = 'DWord'; On = 2; Off = $null }
-           ) }
-        @{ Key = 'NetworkThrottling'; Control = 'ChkNetworkThrottling'; Category = 'Performance'; Label = 'Disabling Network Throttling for Gaming';
-           Entries = @(@{ Path = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'; Name = 'NetworkThrottlingIndex'; Type = 'DWord'; On = -1; Off = 10; ReadValues = @('-1', '4294967295') }) }
-        @{ Key = 'StorageSense';      Control = 'ChkStorageSense';      Category = 'Performance'; Label = 'Enabling Storage Sense';
-           Entries = @(
-               @{ Path = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'; Name = '01'; Type = 'DWord'; On = 1; Off = 0 },
-               @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense'; Name = 'AllowStorageSenseGlobal'; Type = 'DWord'; On = 1; Off = 0 }
-           ) }
+        [PSCustomObject]@{ Id = 'Privacy';            Section = 'OPTIMIZE';  Title = 'Privacy & Security';      Desc = 'Telemetry, ads, Windows/Edge/Office AI, security policies, and O&O app permissions.' }
+        [PSCustomObject]@{ Id = 'GamingPerformance';  Section = 'OPTIMIZE';  Title = 'Gaming & Performance';    Desc = 'CPU/GPU scheduling, graphics, network, Xbox, system services, scheduled tasks, and visual effects.' }
+        [PSCustomObject]@{ Id = 'Update';             Section = 'OPTIMIZE';  Title = 'Windows Update';          Desc = 'Update policy, delivery optimization, Store updates, and driver/restart behavior.' }
+        [PSCustomObject]@{ Id = 'Notifications';      Section = 'OPTIMIZE';  Title = 'Notifications';           Desc = 'System, privacy, security, and lock screen notification controls.' }
+        [PSCustomObject]@{ Id = 'Power';              Section = 'OPTIMIZE';  Title = 'Power Management';        Desc = 'Power plans (including Ultimate & Winhance Power Plan), CPU power, sleep, USB, and battery.' }
+        [PSCustomObject]@{ Id = 'WindowsTheme';       Section = 'CUSTOMIZE'; Title = 'Windows Theme';           Desc = 'Light/Dark mode, transparency, accent colors, wallpaper, and slideshow settings.' }
+        [PSCustomObject]@{ Id = 'Explorer';           Section = 'CUSTOMIZE'; Title = 'File Explorer';           Desc = 'Desktop icons, multitasking, files & folders, associations, This PC, and navigation pane.' }
+        [PSCustomObject]@{ Id = 'ContextMenu';        Section = 'CUSTOMIZE'; Title = 'Context Menu';            Desc = 'Classic context menu, Take Ownership, Compress To, Repair & Maintenance, and Troubleshooting menus.' }
+        [PSCustomObject]@{ Id = 'Taskbar';            Section = 'CUSTOMIZE'; Title = 'Taskbar';                 Desc = 'Alignment, search box, icons, tray overflow, behavior, and Clean Taskbar.' }
+        [PSCustomObject]@{ Id = 'StartMenu';          Section = 'CUSTOMIZE'; Title = 'Start Menu';              Desc = 'Layout, pins, recommendations, pinned folders, and Clean Start Menu.' }
+        [PSCustomObject]@{ Id = 'TimeRegionLanguage'; Section = 'CUSTOMIZE'; Title = 'Time, Region & Language'; Desc = 'Time sync, time zone, regional formats, display language, and keyboard layout.' }
+        [PSCustomObject]@{ Id = 'Sound';              Section = 'CUSTOMIZE'; Title = 'Sound';                   Desc = 'System sound scheme, startup sound, and communications audio ducking.' }
     )
 }
+
+function Get-WindowsBuildNumber {
+    param([int]$OverrideBuild = 0)
+    if ($OverrideBuild -gt 0) { return $OverrideBuild }
+    try { return [int][Environment]::OSVersion.Version.Build } catch { return 22631 }
+}
+
+function Get-OptimizeCatalogRawB64 {
+    return @'
+H4sIAAAAAAAEAOy9iXLbyJIo+it1Nf0ipLHAfXVHxx1wk2RroUXaavmoowMEiyQsEKABUBTdxxH3Q977ufslL7MWLCS4SpRoH/fM6baJWjOzcquszH8OHg7e
+HmQKiXQ6kSkeHB+4B2//9c+B0YVfvQEdUmVod6kyMayuPXHhew8+3PC/tfE7/NSHn9ifCbaFHyz4oTqwbZeSqT125M/d4OcO9SaUWuTc6A88olldUtOce9aQ
+9GyHiBnYF200wol16N2iJtU9w7bg78ODt/8ceH223Hv4dk37hus5U/g0gr+evq/f/l39eH1dv2z//bFVv767a9k9b6I59O7uwtAd24W/3t2Jme7uqmPHoZb3
+iTouTHB3x3YEvzfhB9vSTOOb3JoKC/roUrZ2CQMPfq/d2E734PvxS6+nNXU9OoQVuYuW9NfxgT1ikDLhRw70C44UQP+/DtLwh/TBXwxFadwANmMYCbdKwR9S
+2MoJtbowHmlXtoD/Hvz1/a/vgJ106hd+nhs/z4AZ/Dh7uMUBW/dkI3gJ7EYcXtkWB8VfYWBisi9sCnaccQbijvUB0VzSop5nWH1+uBuGSUn9cWTaDnXEKW/b
+/b5J9/mIR/F1Zfl4IoewW8v2iEu9o9kDddXrBQiTyIpHictIZgOkSIaJVLYBYvA32dUdUNM8Joalm+MuIIh99DT3vqM5x6TlaY5HhtQaHzPEwSaNnqFryI2J
+DlDdJ/RteuJCGFwTaa/L4Z60v2U7E3ufI0pNRxQrug3nVHGRFBRBGRvQaGtgTwgfibCRCJAOpyukqGBApiiwBkiCAeWFm5GJ4Q24ehEeMkFg//cujGxOyWQA
+KoYk7zGejK7UMvaHVtlGmw590Exq6U9DYzz7WY5Nz/BMqgBEN5EBsahkIxEciSGK64ykAxuhbPAoWmdai2bE7omO7gIM7xpztZuL18OM52iWO4K1Wfp0CTqi
+rayZnwjt9UBNliCvW1oHIM2GNscMkKKBLwL4EbtgzN3n+IgVG74G2riBXL6n6ZSAHg4H0nP35xjxXc5A5oVE9kQzzZE2okuYYUXT7/uOPba6Yr016t579ggO
+QOgDDqmSkaF7Y4cCBohrm0ZXnjAHf4C/UxdOH8cPHkPDIz0DkImIdHUHzKoEEWaWbVE8UBKc41QqUyT2xJJTuMfkntIRdDVc0qzyBvAjTNVxoAdXEtgRhF6J
+V7DCpGoITSSQXQHBAKTt6WhbHb9qW55jm6SpWdSEw8+xIpUqmLIp8IqDtzwH9KKdWRBi8tbI9pieBv2Fqhyh8S6cVm8pN2py7C5gPsdoDCxgSILsWwHZhU2Q
+O/i/2bFmB/KHkIQqB8jETyzb+1qo3L3sl+X90nHmi3/wlJG/5XUPoDgiGhkNbM8Wh+9q9YGZOyvQBY4gbpV2iQmoMafH/LCKTniAQudJHqP3dAq4fNJZ2i31
+Lh2dcVodNILu2VDr0ypA1tvFGZydR9MHkvYrhqXBuDuc6O9UKrXtZM/G50RT//em5g1ehiHtmvnuYDWnMKXtTBFGqT0CUmhZ6f1cVmY/l5Xdz2XlZpYVlb9S
+lqXTJCLKuCRb+P9zshD6o8G6dffU2j2XSFbQLTeQqg3WGsc5BdUUVVIpBHuGaUaU1GfRJldKQLaJljc1JZN6ZjFomPQmpP4vJooG7N9XplIrVTAOSNa6cMC8
+u75m5TnU0wdhvSr0FRd0EHILh+zRqvTShX3G/qgjzbeJMnLMJWQhlcMN1S1mSwQ2j69jLlW+WCNulmjWVJhDqFQBbd3vTp1i9v88G9gjjjQve6M091+NRqma
+irABH+H/VS+l05ls/LdaOpvLluK/VbOpVD4T/63SSKWKxfhvZTWVKpXjv5VK6WJ5wXzFXK6mLuiXhhGz9UXfitX0gr2n0qV8MRf/LVMr1srqgn6pQraSjv9W
+qBTKtcKC/dVL1dqC/ZWKhVxlwbdUtpQtLYBnrlQoFRbsL5/J1/ML9lesF7P5xoIxqzk1t2At+XS+Wqgs6Kfmc/kFOEqxf6LfljAWzeyMl9x8LLHjhKBhA/Br
+p8BdIlgMjARfzC51yGSA3aRdxwRTV/hk9Klusp9gnv5AMpg2ffQq9uNWnOUn1bt9I79mOMB3F2i4UZ6kmiazlAFBw1iCqdGeNja9GYIBHHR8gDdhBKeF91Xw
+lfvziDoambhnaHXwG6eBPwgXIv/886CZY/r9O//rnXNn/eZTBsgNaHhCPeXMo8OmY8P+vClRcCei/+n76se3c+Ih8EGySzBfMyA+VIQIU+qOYzsqk0ukBfLZ
+8swpDmZYY8oWIwhv66WImdeejzlyASYwm9EjhxFgJM7ExyPyD/kXtPwr/jP5TqgJJ+gfki6xE06+c8AOxr2eSWHoaL+W+F2hX0kaW6rdrgJEN9AsnYoNIE2z
+QUa2a7Dl/0H+JdskRCP53+Ao/PX2bVN0OLw7+O0wBM9EVAc8ujs4JrNNIjoctDjCJcABIv/gHwj8s94afLwfcvo7Jv4+4I8S5vBHAaIjOfyNY3hUObf7sLR5
+vzCqh28DToYqEh//7gDatz5Wq/VW6+4AB/tOdA1Uw2Dhq0b2B+1pAITuWwKQ+TtRf9TpCJeduKCuq/URbDBA/fr66ppPhGP/F0GFTXJdR2NXBR6ACXRai75l
+HJWvk7vKwAJwXI9pceFrZznAEFfuXzuzCyfmagO7gQZTfhm7HoYTmAbtHhPXBh6PS8cBYHoK+7dQozap9oAygd93S74OW6YoFdgtILvuTsiRf2OLE6evOjDM
+Lh5BopwD/BzNZCdQcBWFxSwsPWTk36RlO55y1fkCbJFcakP2E1NO5Y8wDM6YlitgB5Gt4ijAH1vaCCf/Qywx0RibJg4om8hjGO0S3I+syVGefA+zLvORa2T7
+Da0zEXepzbhFCjmRhAKfpvo2tLgb2gnJptAHY9hPlxNfRn2xtu/h+QXz2nLcVNyw/h8izGN9BiL89odsTSHucRQeajWzIJ4ttmVYAFKtO88oOOHMMAv8pwWk
+IhWITyg0N5c+jNr5X3wXtPyGDF5849qB/MDn4qtWYEDdMRgHEo3bIe0stFnBOwKxvtE2nq4GxWw5qqDF7Jspa9Ftp55jyyvoAvQzvGHvYgQWA/Pv8tbCJRoL
+CSIWKLjENfqWYliMZG7U68uzy5MQyTAhc8DiXzThrIhV4qWw20iP16x+IE/oA2UqrHQlmTaIBqoBvcoWrqdNXdKhoEhSf/078Sqt1vTEHs6CbS+0ydNkCKzQ
+8500BWYd+dpvOiW+u5EGoRbZuRZSAVvmT0qTgT32nT/Z2UEL7LM/YiY92wBdkVP5uVTIyc9LLDmh5mxAA1JHDPsNWVyIIAQWdhL6iCEJoHnAwEPeTnI8VJI6
+U2LBufTNt+1jFLYlh5YPgB0GjlDBl2RAFhjQpiIYhwzpCQVY9g/82AN/lQBUGXPTcwCUMIJkPS4L7AkCAQUizliQII1248EiD4bjjbWFAzwDOrbl22r3AUWw
+JLZPfKHS9ODLA93O8x25KzCWisXYbEAJdnecEKLAUD/gpiwc44O3mUI2lfr+1zw+NROD7DrPjU84MarpvWlrnS1wySLq3IkhVPVIpJYYdV8RDMuD1e0RfnUw
+ZeyhYCLALMFg0Mee4gLPMB7XRDTrgvYFOlpkhB1jVgxXkegtsJqo1XWFeqEQ2V3oIh5Kf9AcLToxp0R3qOaBtiCXxcwwxk+f6S3GVaMN6kV9MxSLjZuGdX8Q
+vZaP4vA9BjUt2KcPX4bNLuwCJClhDqKZKFiB+2s6tB/oesOBEJb/H0sZa1OBBlbUZCMiULEHOdMZQiKEwO7chsgE2KgEduOY2hQZs1QwfTQb0H9bDJ9fVdXz
+vy/U6unZZX1bFEM/NMzZRqSbMVNe6lHkwahsawbffjxqY5A63ytiAXZMzbpPwOcg9m+5H/KG8UdugsVNgc5J7oHT7aYwPA9+o9bDW279Xtu2F5qWa95oKSvI
+cA7b1PW4ISMHOAo5C37rFHJ/cLJUVbWiqnWV/1NXz9RqvjJR1UYf/npmfmjf65fVgf0ev9Y+mmfXjTNVtId+/RP8w5+n7+3P0L6Sq7y7rjc+0kvHy9KT1vDb
+rTr41LBGb5LJx3fmRaH4+V32NvXn/buKmvqStt5Zb6a1fr9ufTvJXJZL9MP7x4fupKSOz0rqh5pagdGr6kUdFnX2TlU/tGG+oVqpAN1Ub2EJE/W20lf7tUoF
+fqh+UOv1iXr2ru83VC/UE/UWdjT58EHt9++DrrLhhnO8+/BnP1eqfAGZU26df2m1+qe3V6WTpnU56VVu3zQKekrvX5Ss3sW4Xf7afCwNK2cXk07/67A7+jS5
+cDvFWzXbPL0onnxVP+upj/2a17yuNPqt9kX99t31uX7d6F+1Lk5v331oJ7MfS3Zu0hgO+mn1/RXtvL+6qha+XpycVa/bxffXj5NOo3JSLZf0BhD1p/5gdOkM
+vpxWzz68n5S/DAapVL9ycpUZJ8v528+PfatTea/qb666n7Vvk7TRr7w5vZ9++/O69a19fUNPxnX1dPLm/ua24N7cau+Tjyfq5dcri44/9x+b45pbLU4/e6MP
+Q10rFJyLyYf7aupE74zPiuVe7kwtX96fOMOPV+/7pmplsv2bsdZP2f1KpukU63oqlTZvPsMP0KfUGb/7nP9aVdVeh9YKeaNW7Z9/6H4b5758GdpnaqXs5S6d
+4W23ak8+94sZ+mV4M3Tff7toDj60+sns58lp7/JD4Sqndt6ZowtcT8m5+DCtV6aVB2fqPtbOPpyenbx5+Pqt/rGi6v1O4Y1zcX17cq0m1dQ00766cHP1/Fcg
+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
+'@
+}
+
+function Get-OptimizeCatalog {
+    param([switch]$ForceReload)
+    if (-not $ForceReload -and $null -ne $script:OptimizeCatalogCache) {
+        return $script:OptimizeCatalogCache
+    }
+    $b64 = (Get-OptimizeCatalogRawB64) -replace '\s+', ''
+    $gzBytes = [Convert]::FromBase64String($b64)
+    $msIn = New-Object System.IO.MemoryStream(, $gzBytes)
+    $gz = New-Object System.IO.Compression.GZipStream($msIn, [System.IO.Compression.CompressionMode]::Decompress)
+    $sr = New-Object System.IO.StreamReader($gz, [System.Text.Encoding]::UTF8)
+    $jsonText = $sr.ReadToEnd()
+    $sr.Close(); $gz.Close(); $msIn.Close()
+
+    $raw = $jsonText | ConvertFrom-Json
+    $byId = @{}
+    $byFeature = @{}
+    $cats = Get-OptimizeCategoryDefinitions
+    foreach ($c in $cats) { $byFeature[$c.Id] = New-Object System.Collections.ArrayList }
+
+    foreach ($s in @($raw.s)) {
+        $byId[$s.id] = $s
+        if (-not $byFeature.ContainsKey($s.f)) {
+            $byFeature[$s.f] = New-Object System.Collections.ArrayList
+        }
+        [void]$byFeature[$s.f].Add($s)
+    }
+
+    $script:OptimizeCatalogCache = [PSCustomObject]@{
+        Version    = [string]$raw.v
+        Settings   = @($raw.s)
+        ById       = $byId
+        ByFeature  = $byFeature
+        Categories = $cats
+    }
+    return $script:OptimizeCatalogCache
+}
+
+function Get-OptimizeRegistryMap {
+    # Compatibility wrapper returning all catalog settings
+    return (Get-OptimizeCatalog).Settings
+}
+
+function Test-OptimizeSettingAvailable {
+    param(
+        [Parameter(Mandatory = $true)]$Setting,
+        [int]$Build = 0
+    )
+    $bNum = Get-WindowsBuildNumber -OverrideBuild $Build
+    if ($null -eq $Setting.PSObject.Properties['b'] -or $null -eq $Setting.b -or @($Setting.b).Count -eq 0) {
+        return $true
+    }
+    foreach ($range in @($Setting.b)) {
+        $minOk = $true
+        $maxOk = $true
+        if ($null -ne $range.PSObject.Properties['min'] -and $null -ne $range.min) { $minOk = ($bNum -ge [int]$range.min) }
+        if ($null -ne $range.PSObject.Properties['max'] -and $null -ne $range.max) { $maxOk = ($bNum -le [int]$range.max) }
+        if ($minOk -and $maxOk) { return $true }
+    }
+    return $false
+}
+
+function Resolve-OptimizeSettingMatrix {
+    param(
+        [Parameter(Mandatory = $true)]$Setting,
+        [int]$Build = 0
+    )
+    $bNum = Get-WindowsBuildNumber -OverrideBuild $Build
+    if ($bNum -lt 22000 -and $null -ne $Setting.PSObject.Properties['m10'] -and $null -ne $Setting.m10) {
+        return $Setting.m10
+    }
+    return $Setting.m
+}
+
+function ConvertTo-PSRegistryPath {
+    param([string]$RegPath)
+    if ([string]::IsNullOrWhiteSpace($RegPath)) { return '' }
+    $p = $RegPath.Trim()
+    if ($p -match '^HKEY_CURRENT_USER\\(.*)$')   { return 'HKCU:\' + $Matches[1] }
+    if ($p -match '^HKEY_CURRENT_USER$')         { return 'HKCU:\' }
+    if ($p -match '^HKCU\\(.*)$')                { return 'HKCU:\' + $Matches[1] }
+    if ($p -match '^HKEY_LOCAL_MACHINE\\(.*)$')  { return 'HKLM:\' + $Matches[1] }
+    if ($p -match '^HKEY_LOCAL_MACHINE$')        { return 'HKLM:\' }
+    if ($p -match '^HKLM\\(.*)$')                { return 'HKLM:\' + $Matches[1] }
+    if ($p -match '^HKEY_CLASSES_ROOT\\(.*)$')   { return 'Registry::HKEY_CLASSES_ROOT\' + $Matches[1] }
+    if ($p -match '^HKCR\\(.*)$')                { return 'Registry::HKEY_CLASSES_ROOT\' + $Matches[1] }
+    if ($p -match '^HKEY_USERS\\(.*)$')          { return 'Registry::HKEY_USERS\' + $Matches[1] }
+    if ($p -match '^HKU\\(.*)$')                 { return 'Registry::HKEY_USERS\' + $Matches[1] }
+    if ($p -match '^HKEY_CURRENT_CONFIG\\(.*)$') { return 'Registry::HKEY_CURRENT_CONFIG\' + $Matches[1] }
+    return $p
+}
+
+function Parse-OptimizeCellSpec {
+    param([string]$CellText)
+    if ($null -eq $CellText) {
+        return [PSCustomObject]@{ Op = 'Skip'; Value = $null; AllowAbsent = $true }
+    }
+    $raw = $CellText.Trim()
+    if ($raw -eq '') {
+        return [PSCustomObject]@{ Op = 'Skip'; Value = $null; AllowAbsent = $true }
+    }
+    if ($raw -match '^deletes?\s+value$' -or $raw -match '^not\s+set$' -or $raw -match '^removed?$') {
+        return [PSCustomObject]@{ Op = 'DeleteValue'; Value = $null; AllowAbsent = $true }
+    }
+    if ($raw -match '^deletes?\s+key$' -or $raw -match '^key\s+absent$' -or $raw -match '^no\s+key$') {
+        return [PSCustomObject]@{ Op = 'DeleteKey'; Value = $null; AllowAbsent = $true }
+    }
+    if ($raw -match '^key\s+exists$' -or $raw -match '^creates?\s+key$') {
+        return [PSCustomObject]@{ Op = 'EnsureKey'; Value = ''; AllowAbsent = $false }
+    }
+    $allowAbsent = $false
+    if ($raw -match '^(.*?)\s*\(or not set\)$') {
+        $allowAbsent = $true
+        $raw = $Matches[1].Trim()
+    }
+    if ($raw -eq '(empty)' -or $raw -eq '""' -or $raw -eq "''") {
+        $raw = ''
+    } elseif ($raw.Length -ge 2 -and (($raw.StartsWith('"') -and $raw.EndsWith('"')) -or ($raw.StartsWith("'") -and $raw.EndsWith("'")))) {
+        $raw = $raw.Substring(1, $raw.Length - 2)
+    }
+    return [PSCustomObject]@{ Op = 'Set'; Value = $raw; AllowAbsent = $allowAbsent }
+}
+
+function ConvertFrom-OptimizeHexBytes {
+    param([string]$HexText)
+    if ([string]::IsNullOrWhiteSpace($HexText)) { return [byte[]]@() }
+    $clean = $HexText -replace '0x', '' -replace '[^0-9A-Fa-f]', ''
+    if ($clean.Length -eq 0 -or ($clean.Length % 2) -ne 0) { return $null }
+    $bytes = New-Object byte[] ($clean.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        $bytes[$i] = [Convert]::ToByte($clean.Substring($i * 2, 2), 16)
+    }
+    return $bytes
+}
+
+function Compare-OptimizeRegistryValue {
+    param(
+        $ActualValue,
+        [bool]$ValueExists,
+        [bool]$KeyExists,
+        [string]$ValueType,
+        [Parameter(Mandatory = $true)]$Spec
+    )
+    switch ($Spec.Op) {
+        'Skip'        { return $true }
+        'DeleteKey'   { return (-not $KeyExists) }
+        'EnsureKey'   { return $KeyExists }
+        'DeleteValue' { return (-not $KeyExists -or -not $ValueExists) }
+        'Set' {
+            if (-not $KeyExists -or -not $ValueExists) {
+                return [bool]$Spec.AllowAbsent
+            }
+            $exp = [string]$Spec.Value
+            switch -Regex ($ValueType) {
+                '^(DWord|REG_DWORD)$' {
+                    try {
+                        $expLong = if ($exp -match '^0x([0-9a-fA-F]+)$') { [Convert]::ToInt64($Matches[1], 16) } else { [int64]$exp }
+                        $actLong = [int64]$ActualValue
+                        if ($actLong -lt 0) { $actUnsigned = [uint32]([BitConverter]::ToUInt32([BitConverter]::GetBytes([int32]$actLong), 0)) } else { $actUnsigned = [uint64]$actLong }
+                        if ($expLong -lt 0) { $expUnsigned = [uint32]([BitConverter]::ToUInt32([BitConverter]::GetBytes([int32]$expLong), 0)) } else { $expUnsigned = [uint64]$expLong }
+                        return ($actLong -eq $expLong -or $actUnsigned -eq $expUnsigned)
+                    } catch {
+                        return ("$ActualValue" -eq $exp)
+                    }
+                }
+                '^(QWord|REG_QWORD)$' {
+                    try {
+                        $expQ = if ($exp -match '^0x([0-9a-fA-F]+)$') { [Convert]::ToInt64($Matches[1], 16) } else { [int64]$exp }
+                        return ([int64]$ActualValue -eq $expQ)
+                    } catch { return ("$ActualValue" -eq $exp) }
+                }
+                '^Binary$' {
+                    $expBytes = ConvertFrom-OptimizeHexBytes -HexText $exp
+                    if ($null -eq $expBytes -or $null -eq $ActualValue) { return $false }
+                    $actBytes = [byte[]]$ActualValue
+                    if ($actBytes.Length -ne $expBytes.Length) { return $false }
+                    for ($i = 0; $i -lt $actBytes.Length; $i++) {
+                        if ($actBytes[$i] -ne $expBytes[$i]) { return $false }
+                    }
+                    return $true
+                }
+                '^MultiString$' {
+                    $actStr = if ($ActualValue -is [array]) { $ActualValue -join "`n" } else { "$ActualValue" }
+                    return ($actStr -eq $exp)
+                }
+                '^None$' {
+                    return $KeyExists
+                }
+                default {
+                    return ("$ActualValue" -ieq $exp)
+                }
+            }
+        }
+    }
+    return $false
+}
+
+function Get-ActivePowerSettingsCache {
+    $cache = @{ ActiveGuid = ''; Values = @{} }
+    try {
+        $actOut = & powercfg /getactivescheme 2>$null
+        if ($actOut -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
+            $cache.ActiveGuid = $Matches[1].ToLowerInvariant()
+        }
+        $qOut = & powercfg /query SCHEME_CURRENT 2>$null
+        $curSub = ''
+        $curSet = ''
+        $curAc = $null
+        $curDc = $null
+        foreach ($line in $qOut) {
+            if ($line -match 'Subgroup GUID:\s*([0-9a-fA-F-]{36})') {
+                if ($curSub -and $curSet -and $null -ne $curAc) {
+                    $cache.Values["$curSub|$curSet"] = @{ AC = $curAc; DC = $curDc }
+                }
+                $curSub = $Matches[1].ToLowerInvariant()
+                $curSet = ''; $curAc = $null; $curDc = $null
+            } elseif ($line -match 'Power Setting GUID:\s*([0-9a-fA-F-]{36})') {
+                if ($curSub -and $curSet -and $null -ne $curAc) {
+                    $cache.Values["$curSub|$curSet"] = @{ AC = $curAc; DC = $curDc }
+                }
+                $curSet = $Matches[1].ToLowerInvariant()
+                $curAc = $null; $curDc = $null
+            } elseif ($line -match 'Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)') {
+                $curAc = [Convert]::ToInt64($Matches[1], 16)
+            } elseif ($line -match 'Current DC Power Setting Index:\s*0x([0-9a-fA-F]+)') {
+                $curDc = [Convert]::ToInt64($Matches[1], 16)
+            }
+        }
+        if ($curSub -and $curSet -and $null -ne $curAc) {
+            $cache.Values["$curSub|$curSet"] = @{ AC = $curAc; DC = $curDc }
+        }
+    } catch {}
+    return $cache
+}
+
+function Get-ScheduledTasksStateCache {
+    $cache = @{}
+    try {
+        $tasks = Get-ScheduledTask -ErrorAction SilentlyContinue
+        foreach ($t in $tasks) {
+            $full = ($t.TaskPath.TrimEnd('\') + '\' + $t.TaskName)
+            $stateStr = if ($t.State -eq 'Disabled') { 'Disabled' } else { 'Enabled' }
+            $cache[$full.ToLowerInvariant()] = $stateStr
+            $cache[$t.TaskName.ToLowerInvariant()] = $stateStr
+        }
+    } catch {}
+    return $cache
+}
+
+function Get-OptimizeSettingState {
+    param(
+        [Parameter(Mandatory = $true)]$Setting,
+        [int]$Build = 0,
+        [hashtable]$PowerCache = $null,
+        [hashtable]$TaskCache = $null
+    )
+    $mat = Resolve-OptimizeSettingMatrix -Setting $Setting -Build $Build
+    if ($null -eq $mat) { return $null }
+
+    # Special KeyedSelection live readers for Windows-supplied lists
+    switch ($Setting.id) {
+        'region-time-zone'        { try { return (Get-TimeZone -ErrorAction Stop).Id } catch { return $null } }
+        'region-format'           { try { return (Get-Culture -ErrorAction Stop).Name } catch { return $null } }
+        'region-home-location'    { try { return [string](Get-WinHomeLocation -ErrorAction Stop).GeoId } catch { return $null } }
+        'region-display-language' { try { return (Get-WinUILanguageOverride -ErrorAction SilentlyContinue).Name } catch { return $null } }
+        'region-system-locale'    { try { return (Get-WinSystemLocale -ErrorAction Stop).Name } catch { return $null } }
+        'region-short-date'       { try { return (Get-ItemProperty -Path 'HKCU:\Control Panel\International' -Name 'sShortDate' -ErrorAction Stop).sShortDate } catch { return $null } }
+        'theme-wallpaper-picture' { try { return (Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'WallPaper' -ErrorAction Stop).WallPaper } catch { return '' } }
+        'theme-wallpaper-color'   { try { return (Get-ItemProperty -Path 'HKCU:\Control Panel\Colors' -Name 'Background' -ErrorAction Stop).Background } catch { return '0 0 0' } }
+    }
+
+    $targets = @($mat.tg)
+    $options = @($mat.op)
+
+    # PowerPlan detection
+    if ($targets.Count -eq 1 -and $targets[0].k -eq 'PowerPlan') {
+        $actGuid = if ($PowerCache -and $PowerCache.ActiveGuid) { $PowerCache.ActiveGuid } else { (Get-ActivePowerSettingsCache).ActiveGuid }
+        if ($actGuid) {
+            foreach ($opt in $options) {
+                if ($opt.v.Count -gt 0 -and $opt.v[0].ToLowerInvariant() -eq $actGuid) {
+                    return [string]$opt.l
+                }
+            }
+            return $actGuid
+        }
+        return $null
+    }
+
+    # Slider (PowerCfg numeric value)
+    if ($Setting.c -eq 'Slider' -and $targets.Count -ge 1 -and $targets[0].k -eq 'Power') {
+        $key = "$($targets[0].sg.ToLowerInvariant())|$($targets[0].st.ToLowerInvariant())"
+        if ($PowerCache -and $PowerCache.Values.ContainsKey($key)) {
+            $rawVal = [int64]$PowerCache.Values[$key].AC
+            if ($targets[0].PSObject.Properties['u'] -and $targets[0].u -eq 'Minutes') {
+                return [int][Math]::Round($rawVal / 60.0)
+            }
+            return [int]$rawVal
+        }
+        return $null
+    }
+
+    # TextBox (e.g. theme-wallpaper-album)
+    if ($Setting.c -eq 'TextBox') {
+        return ''
+    }
+
+    if ($targets.Count -eq 0 -or $options.Count -eq 0) { return $null }
+
+    # Read all targets once
+    $readings = @()
+    foreach ($t in $targets) {
+        if ($t.k -eq 'Registry') {
+            $psPath = ConvertTo-PSRegistryPath -RegPath $t.p
+            $keyExists = $false
+            $valExists = $false
+            $actVal = $null
+            if ($psPath) {
+                try {
+                    $keyExists = Test-Path -LiteralPath $psPath -ErrorAction SilentlyContinue
+                    if ($keyExists) {
+                        $propName = if ($t.n -eq '(Default)' -or $t.n -eq '@') { '(default)' } else { $t.n }
+                        if ($t.t -ne 'None') {
+                            $item = Get-ItemProperty -LiteralPath $psPath -Name $propName -ErrorAction SilentlyContinue
+                            if ($null -ne $item -and $null -ne $item.PSObject.Properties[$propName]) {
+                                $valExists = $true
+                                $actVal = $item.$propName
+                            }
+                        }
+                    }
+                } catch {}
+            }
+            $readings += [PSCustomObject]@{ Kind = 'Registry'; KeyExists = $keyExists; ValExists = $valExists; Value = $actVal; Type = $t.t }
+        } elseif ($t.k -eq 'ScheduledTask') {
+            $taskKey = $t.p.ToLowerInvariant()
+            $st = $null
+            if ($TaskCache) {
+                if ($TaskCache.ContainsKey($taskKey)) { $st = $TaskCache[$taskKey] }
+                elseif ($TaskCache.ContainsKey(('\' + $taskKey.TrimStart('\')))) { $st = $TaskCache['\' + $taskKey.TrimStart('\')] }
+            }
+            $readings += [PSCustomObject]@{ Kind = 'ScheduledTask'; State = $st }
+        } elseif ($t.k -eq 'Power') {
+            $pKey = "$($t.sg.ToLowerInvariant())|$($t.st.ToLowerInvariant())"
+            $pVal = if ($PowerCache -and $PowerCache.Values.ContainsKey($pKey)) { $PowerCache.Values[$pKey].AC } else { $null }
+            $readings += [PSCustomObject]@{ Kind = 'Power'; Value = $pVal }
+        } else {
+            $readings += [PSCustomObject]@{ Kind = $t.k; Value = $null }
+        }
+    }
+
+    # Match options (prefer exact match over AllowAbsent fallback)
+    $fallbackMatch = $null
+    foreach ($opt in $options) {
+        $allMatch = $true
+        $usedAbsentFallback = $false
+        $vals = @($opt.v)
+        for ($i = 0; $i -lt $targets.Count; $i++) {
+            $cellText = if ($i -lt $vals.Count) { [string]$vals[$i] } else { '' }
+            $rd = $readings[$i]
+            if ($rd.Kind -eq 'Registry') {
+                $spec = Parse-OptimizeCellSpec -CellText $cellText
+                if (-not (Compare-OptimizeRegistryValue -ActualValue $rd.Value -ValueExists $rd.ValExists -KeyExists $rd.KeyExists -ValueType $rd.Type -Spec $spec)) {
+                    $allMatch = $false; break
+                }
+                if ($spec.Op -eq 'Set' -and $spec.AllowAbsent -and (-not $rd.KeyExists -or -not $rd.ValExists)) {
+                    $usedAbsentFallback = $true
+                }
+            } elseif ($rd.Kind -eq 'ScheduledTask') {
+                if ([string]::IsNullOrEmpty($cellText)) { continue }
+                if ($null -eq $rd.State) { $allMatch = $false; break }
+                if ($rd.State -ine $cellText.Trim()) { $allMatch = $false; break }
+            } elseif ($rd.Kind -eq 'Power') {
+                if ([string]::IsNullOrEmpty($cellText)) { continue }
+                if ($null -eq $rd.Value) { $allMatch = $false; break }
+                try {
+                    if ([int64]$rd.Value -ne [int64]$cellText) { $allMatch = $false; break }
+                } catch { $allMatch = $false; break }
+            }
+        }
+        if ($allMatch) {
+            if (-not $usedAbsentFallback) { return [string]$opt.l }
+            if ($null -eq $fallbackMatch) { $fallbackMatch = [string]$opt.l }
+        }
+    }
+    return $fallbackMatch
+}
+
+function Get-OptimizeDiffPlan {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$CurrentStates,
+        [Parameter(Mandatory = $true)][hashtable]$PendingChanges,
+        [int]$Build = 0
+    )
+    $cat = Get-OptimizeCatalog
+    $plan = New-Object System.Collections.ArrayList
+    foreach ($id in $PendingChanges.Keys) {
+        if (-not $cat.ById.ContainsKey($id)) { continue }
+        $setting = $cat.ById[$id]
+        $newVal = $PendingChanges[$id]
+        $oldVal = if ($CurrentStates.ContainsKey($id)) { $CurrentStates[$id] } else { $null }
+        if ($setting.c -ne 'Action' -and "$oldVal" -eq "$newVal") { continue }
+        $mat = Resolve-OptimizeSettingMatrix -Setting $setting -Build $Build
+        [void]$plan.Add([PSCustomObject]@{
+            Id       = $id
+            Setting  = $setting
+            Matrix   = $mat
+            OldValue = $oldVal
+            NewValue = $newVal
+        })
+    }
+    return , @($plan)
+}
+
+function Send-ShellSettingChange {
+    try {
+        if (-not ('WinToolsShellNative' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WinToolsShellNative {
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, string pvParam, uint fWinIni);
+}
+"@ -ErrorAction SilentlyContinue
+        }
+        $res = [UIntPtr]::Zero
+        [void][WinToolsShellNative]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'ImmersiveColorSet', 2, 1000, [ref]$res)
+        [void][WinToolsShellNative]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 1000, [ref]$res)
+    } catch {}
+}
+
+function Invoke-OptimizeSettingApply {
+    param(
+        [Parameter(Mandatory = $true)]$Setting,
+        [Parameter(Mandatory = $true)]$Matrix,
+        $TargetValue,
+        [bool]$IsAdmin = $true
+    )
+    $result = [PSCustomObject]@{
+        Id                   = $Setting.id
+        Name                 = $Setting.n
+        Success              = $true
+        Skipped              = $false
+        Error                = ''
+        NeedsExplorerRestart = ($null -ne $Matrix.PSObject.Properties['rr'] -and $Matrix.rr -eq 'explorer')
+        NeedsShellBroadcast  = ($Setting.f -in @('WindowsTheme', 'Explorer', 'Taskbar', 'TimeRegionLanguage', 'Sound'))
+    }
+
+    if ($Setting.PSObject.Properties['a'] -and $Setting.a -eq 1 -and -not $IsAdmin) {
+        $result.Success = $false
+        $result.Skipped = $true
+        $result.Error = 'Requires Administrator privileges'
+        return $result
+    }
+
+    try {
+        # Special KeyedSelection live writers
+        switch ($Setting.id) {
+            'region-time-zone' {
+                Set-TimeZone -Id ([string]$TargetValue) -ErrorAction Stop
+                return $result
+            }
+            'region-format' {
+                Set-Culture -CultureInfo ([string]$TargetValue) -ErrorAction Stop
+                return $result
+            }
+            'region-home-location' {
+                Set-WinHomeLocation -GeoId ([int]$TargetValue) -ErrorAction Stop
+                return $result
+            }
+            'region-display-language' {
+                Set-WinUILanguageOverride -Language ([string]$TargetValue) -ErrorAction Stop
+                return $result
+            }
+            'region-system-locale' {
+                Set-WinSystemLocale -SystemLocale ([string]$TargetValue) -ErrorAction Stop
+                return $result
+            }
+            'region-short-date' {
+                Set-ItemProperty -Path 'HKCU:\Control Panel\International' -Name 'sShortDate' -Value ([string]$TargetValue) -Type String -ErrorAction Stop
+                return $result
+            }
+            'theme-wallpaper-picture' {
+                $wpPath = [string]$TargetValue
+                if (-not (Test-Path -LiteralPath $wpPath)) { throw "Wallpaper file not found: $wpPath" }
+                Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'WallPaper' -Value $wpPath -Type String -ErrorAction Stop
+                Send-ShellSettingChange
+                [void][WinToolsShellNative]::SystemParametersInfo(0x0014, 0, $wpPath, 3)
+                return $result
+            }
+            'theme-wallpaper-color' {
+                $rgb = [string]$TargetValue
+                Set-ItemProperty -Path 'HKCU:\Control Panel\Colors' -Name 'Background' -Value $rgb -Type String -ErrorAction Stop
+                Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'WallPaper' -Value '' -Type String -ErrorAction Stop
+                Send-ShellSettingChange
+                [void][WinToolsShellNative]::SystemParametersInfo(0x0014, 0, '', 3)
+                return $result
+            }
+        }
+
+        $targets = @($Matrix.tg)
+        $options = @($Matrix.op)
+
+        # PowerPlan activation
+        if ($targets.Count -eq 1 -and $targets[0].k -eq 'PowerPlan') {
+            $guid = [string]$TargetValue
+            $matchedOpt = $options | Where-Object { $_.l -eq $guid } | Select-Object -First 1
+            if ($matchedOpt -and $matchedOpt.v.Count -gt 0) { $guid = [string]$matchedOpt.v[0] }
+
+            $existing = (& powercfg /list 2>$null) -join "`n"
+            if ($existing -notmatch [regex]::Escape($guid)) {
+                if ($guid -ieq 'e9a42b02-d5df-448d-aa00-03f14749eb61') {
+                    & powercfg /duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>$null | Out-Null
+                } elseif ($guid -ieq '57696e68-616e-6365-506f-776572000000') {
+                    # Create Winhance Power Plan cloned from High Performance with its dedicated GUID
+                    & powercfg /duplicatescheme 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 57696e68-616e-6365-506f-776572000000 2>$null | Out-Null
+                    & powercfg /changename 57696e68-616e-6365-506f-776572000000 "Winhance Power Plan" "Optimized performance power plan from Winhance" 2>$null | Out-Null
+                } elseif ($guid -ieq '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c') {
+                    & powercfg /duplicatescheme 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null | Out-Null
+                }
+            }
+            $act = & powercfg /setactive $guid 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "powercfg /setactive failed: $act" }
+            return $result
+        }
+
+        # Slider (PowerCfg numeric value)
+        if ($Setting.c -eq 'Slider' -and $targets.Count -ge 1 -and $targets[0].k -eq 'Power') {
+            $numVal = [int64]$TargetValue
+            if ($targets[0].PSObject.Properties['u'] -and $targets[0].u -eq 'Minutes') {
+                $numVal = $numVal * 60
+            }
+            $sg = $targets[0].sg; $st = $targets[0].st
+            & powercfg /setacvalueindex SCHEME_CURRENT $sg $st $numVal 2>&1 | Out-Null
+            & powercfg /setdcvalueindex SCHEME_CURRENT $sg $st $numVal 2>&1 | Out-Null
+            & powercfg /setactive SCHEME_CURRENT 2>&1 | Out-Null
+            return $result
+        }
+
+        # Find chosen option object (for Toggle / Selection / KeyedSelection)
+        $chosenOpt = $null
+        if ($Setting.c -ne 'Action' -and $Setting.c -ne 'TextBox') {
+            $chosenOpt = $options | Where-Object { $_.l -eq [string]$TargetValue } | Select-Object -First 1
+            if ($null -eq $chosenOpt -and $options.Count -gt 0) {
+                throw "Option '$TargetValue' not found for setting '$($Setting.id)'."
+            }
+        }
+
+        # Apply targets
+        $serviceToSync = @()
+        if ($null -ne $chosenOpt) {
+            $vals = @($chosenOpt.v)
+            for ($i = 0; $i -lt $targets.Count; $i++) {
+                $t = $targets[$i]
+                $cellText = if ($i -lt $vals.Count) { [string]$vals[$i] } else { '' }
+                if ($t.k -eq 'Registry') {
+                    $psPath = ConvertTo-PSRegistryPath -RegPath $t.p
+                    $spec = Parse-OptimizeCellSpec -CellText $cellText
+                    switch ($spec.Op) {
+                        'Skip' { continue }
+                        'DeleteKey' {
+                            if (Test-Path -LiteralPath $psPath) {
+                                Remove-Item -LiteralPath $psPath -Recurse -Force -ErrorAction Stop
+                            }
+                        }
+                        'EnsureKey' {
+                            if (-not (Test-Path -LiteralPath $psPath)) {
+                                New-Item -Path $psPath -Force -ErrorAction Stop | Out-Null
+                            }
+                        }
+                        'DeleteValue' {
+                            if (Test-Path -LiteralPath $psPath) {
+                                $propName = if ($t.n -eq '(Default)' -or $t.n -eq '@') { '(default)' } else { $t.n }
+                                Remove-ItemProperty -LiteralPath $psPath -Name $propName -Force -ErrorAction SilentlyContinue
+                            }
+                        }
+                        'Set' {
+                            if (-not (Test-Path -LiteralPath $psPath)) {
+                                New-Item -Path $psPath -Force -ErrorAction Stop | Out-Null
+                            }
+                            $propName = if ($t.n -eq '(Default)' -or $t.n -eq '@') { '(default)' } else { $t.n }
+                            $rawVal = [string]$spec.Value
+                            switch -Regex ($t.t) {
+                                '^(DWord|REG_DWORD)$' {
+                                    $v64 = if ($rawVal -match '^0x([0-9a-fA-F]+)$') { [Convert]::ToInt64($Matches[1], 16) } else { [int64]$rawVal }
+                                    $v32 = if ($v64 -gt [int32]::MaxValue) { [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$v64), 0) } else { [int32]$v64 }
+                                    Set-ItemProperty -LiteralPath $psPath -Name $propName -Value $v32 -Type DWord -Force -ErrorAction Stop
+                                }
+                                '^(QWord|REG_QWORD)$' {
+                                    $v64 = if ($rawVal -match '^0x([0-9a-fA-F]+)$') { [Convert]::ToInt64($Matches[1], 16) } else { [int64]$rawVal }
+                                    Set-ItemProperty -LiteralPath $psPath -Name $propName -Value $v64 -Type QWord -Force -ErrorAction Stop
+                                }
+                                '^Binary$' {
+                                    $bytes = ConvertFrom-OptimizeHexBytes -HexText $rawVal
+                                    if ($null -eq $bytes) { throw "Invalid binary hex value: $rawVal" }
+                                    Set-ItemProperty -LiteralPath $psPath -Name $propName -Value $bytes -Type Binary -Force -ErrorAction Stop
+                                }
+                                '^MultiString$' {
+                                    $arr = @($rawVal -split "`r?`n")
+                                    Set-ItemProperty -LiteralPath $psPath -Name $propName -Value $arr -Type MultiString -Force -ErrorAction Stop
+                                }
+                                '^None$' {
+                                    # Key already ensured above
+                                }
+                                default {
+                                    Set-ItemProperty -LiteralPath $psPath -Name $propName -Value $rawVal -Type String -Force -ErrorAction Stop
+                                }
+                            }
+                            # Track service Start changes so we can also stop/start the service
+                            if ($t.p -match 'SYSTEM\\CurrentControlSet\\Services\\([^\\]+)$' -and $t.n -ieq 'Start') {
+                                $serviceToSync += @{ Name = $Matches[1]; StartVal = $rawVal }
+                            }
+                        }
+                    }
+                } elseif ($t.k -eq 'ScheduledTask') {
+                    $taskFull = $t.p
+                    $taskDir = Split-Path -Path $taskFull -Parent
+                    $taskName = Split-Path -Path $taskFull -Leaf
+                    if (-not $taskDir.EndsWith('\')) { $taskDir += '\' }
+                    if ($cellText -imatch 'Disabled') {
+                        try { Disable-ScheduledTask -TaskPath $taskDir -TaskName $taskName -ErrorAction Stop | Out-Null }
+                        catch { & schtasks.exe /Change /TN $taskFull /DISABLE 2>$null | Out-Null }
+                    } elseif ($cellText -imatch 'Enabled') {
+                        try { Enable-ScheduledTask -TaskPath $taskDir -TaskName $taskName -ErrorAction Stop | Out-Null }
+                        catch { & schtasks.exe /Change /TN $taskFull /ENABLE 2>$null | Out-Null }
+                    }
+                } elseif ($t.k -eq 'Power') {
+                    if (-not [string]::IsNullOrWhiteSpace($cellText)) {
+                        $valInt = [int64]$cellText
+                        & powercfg /setacvalueindex SCHEME_CURRENT $t.sg $t.st $valInt 2>&1 | Out-Null
+                        & powercfg /setdcvalueindex SCHEME_CURRENT $t.sg $t.st $valInt 2>&1 | Out-Null
+                        & powercfg /setactive SCHEME_CURRENT 2>&1 | Out-Null
+                    }
+                }
+            }
+        }
+
+        # Sync running service state if Start value was changed
+        foreach ($svc in $serviceToSync) {
+            try {
+                if ($svc.StartVal -eq '4') {
+                    Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
+                } elseif ($svc.StartVal -eq '2') {
+                    Start-Service -Name $svc.Name -ErrorAction SilentlyContinue
+                }
+            } catch {}
+        }
+
+        # Execute matching codeBlocks (RegFile or PowerShell)
+        if ($null -ne $Matrix.PSObject.Properties['cb'] -and $null -ne $Matrix.cb) {
+            foreach ($cb in @($Matrix.cb)) {
+                $lbl = [string]$cb.l
+                $shouldRun = $false
+                if ($lbl -ieq 'On Apply' -or $Setting.c -in @('Action', 'TextBox')) {
+                    $shouldRun = $true
+                } elseif ($lbl -match '^When set to\s+(.+)$') {
+                    $matchOpt = $Matches[1].Trim()
+                    if ($matchOpt -ieq [string]$TargetValue -or ([string]$TargetValue).StartsWith($matchOpt, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $shouldRun = $true
+                    }
+                }
+                if (-not $shouldRun) { continue }
+
+                if ($cb.k -eq 'RegFile') {
+                    $tmpReg = Join-Path $env:TEMP ("wintoolsui_opt_{0}.reg" -f ([Guid]::NewGuid().ToString('N')))
+                    try {
+                        [System.IO.File]::WriteAllText($tmpReg, [string]$cb.b, [System.Text.Encoding]::Unicode)
+                        $regOut = & reg.exe import $tmpReg 2>&1
+                        if ($LASTEXITCODE -ne 0) { throw "reg.exe import failed: $regOut" }
+                    } finally {
+                        if (Test-Path -LiteralPath $tmpReg) { Remove-Item -LiteralPath $tmpReg -Force -ErrorAction SilentlyContinue }
+                    }
+                } elseif ($cb.k -eq 'PowerShell') {
+                    $scriptText = [string]$cb.b
+                    if ($Setting.c -eq 'TextBox') {
+                        $safeVal = ([string]$TargetValue) -replace "'", "''"
+                        $scriptText = $scriptText.Replace('{{value}}', $safeVal)
+                    }
+                    $sb = [scriptblock]::Create($scriptText)
+                    & $sb | Out-Null
+                }
+            }
+        }
+    } catch {
+        $result.Success = $false
+        $result.Error = $_.Exception.Message
+    }
+
+    return $result
+}
+
+function Get-OptimizePrivacyTemplateIds {
+    param([Parameter(Mandatory = $true)][ValidateSet('Minimal', 'Standard', 'Maximal')][string]$Template)
+    $minimal = [ordered]@{
+        'privacy-diagnostics'              = 'Off'
+        'privacy-tailored-experiences'     = 'Off'
+        'privacy-advertising-id'           = 'Off'
+        'privacy-ads-promotional-master'   = 'Deny'
+        'privacy-content-delivery-allowed' = 'Off'
+        'privacy-subscribed-content'       = 'Off'
+        'privacy-soft-landing'             = 'Off'
+        'privacy-silent-installed-apps'    = 'Off'
+        'privacy-lock-screen-overlay'      = 'Off'
+        'oo-ceip'                          = 'On'
+        'oo-edge-search-ads'               = 'On'
+    }
+    if ($Template -eq 'Minimal') { return $minimal }
+
+    $standard = [ordered]@{}
+    foreach ($k in $minimal.Keys) { $standard[$k] = $minimal[$k] }
+    $stdExtra = [ordered]@{
+        'privacy-location-services'        = 'Off'
+        'privacy-activity-history'         = 'Off'
+        'privacy-timeline-suggestions'     = 'Off'
+        'privacy-app-launch-tracking'      = 'Off'
+        'privacy-language-list'            = 'Off'
+        'privacy-speech-recognition'       = 'Off'
+        'privacy-inking-typing-dictionary' = 'Off'
+        'privacy-improve-inking-typing'    = 'Off'
+        'privacy-feedback-frequency'       = 'Off'
+        'privacy-search-highlights'        = 'Off'
+        'privacy-search-store-suggestions' = 'Off'
+        'privacy-allow-cortana'            = 'Off'
+        'privacy-turn-off-copilot'         = 'Off'
+        'privacy-block-recall-enablement'  = 'Off'
+        'privacy-disable-recall-snapshots' = 'Off'
+        'privacy-disable-click-to-do'      = 'Off'
+        'security-error-reporting'         = 'Off'
+        'security-wifi-sense'              = 'Off'
+        'oo-handwriting'                   = 'On'
+    }
+    foreach ($k in $stdExtra.Keys) { $standard[$k] = $stdExtra[$k] }
+    if ($Template -eq 'Standard') { return $standard }
+
+    # Maximal: all Winhance Privacy recommended + strict O&O hardware/security denies
+    $maximal = [ordered]@{}
+    foreach ($k in $standard.Keys) { $maximal[$k] = $standard[$k] }
+    $cat = Get-OptimizeCatalog
+    foreach ($s in @($cat.ByFeature['Privacy'])) {
+        $mat = Resolve-OptimizeSettingMatrix -Setting $s
+        if ($null -eq $mat) { continue }
+        $recOpt = @($mat.op) | Where-Object { $_.PSObject.Properties['r'] -and $_.r -eq 1 } | Select-Object -First 1
+        if ($null -ne $recOpt -and -not $maximal.Contains($s.id)) {
+            $maximal[$s.id] = [string]$recOpt.l
+        }
+    }
+    foreach ($ooMax in @(
+        'oo-app-camera','oo-app-mic','oo-app-account-info','oo-app-contacts',
+        'oo-app-calendar','oo-app-email','oo-app-call-history','oo-app-tasks',
+        'oo-app-messages','oo-defender-telemetry','oo-smartscreen'
+    )) {
+        $maximal[$ooMax] = 'On'
+    }
+    $maximal['security-bitlocker-auto-encryption'] = 'Off'
+    $maximal['privacy-camera-access'] = 'Off'
+    $maximal['privacy-microphone-access'] = 'Off'
+    return $maximal
+}
+
+#endregion
 
 function Get-JobConflictGroup {
     [CmdletBinding()]
@@ -581,7 +1789,7 @@ function Get-JobConflictGroup {
     )
 
     switch ($Action) {
-        { $_ -in @('Search', 'Installed', 'ShowDetails', 'WinBackup_Verify') } {
+        { $_ -in @('Search', 'Installed', 'ShowDetails', 'WinBackup_Verify', 'ScanOptimizeStates') } {
             return 'None'
         }
         { $_ -in @('Install', 'Uninstall', 'Update', 'UtilWingetRepair', 'UtilInstallChoco') } {
@@ -3883,251 +5091,117 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                 </Grid>
             </TabItem>
             
-            <!-- Optimize Tab (Combines Privacy, Performance, Customization) -->
+            <!-- Optimize Tab (Full Winhance Optimize & Customize + O&O Privacy) -->
             <TabItem Header="Optimize">
                 <Grid Margin="10">
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
-                    
-                    <TabControl Name="OptimizeSubTabs" Grid.Row="0" Margin="0,0,0,10" BorderThickness="0" Background="Transparent">
-                        <!-- Customization & Theme Sub-Tab -->
-                        <TabItem Header="Customization">
-                            <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                <StackPanel Margin="5,10,5,15">
-                                    <TextBlock Text="Theme &amp; Customization" FontWeight="Bold" FontSize="18" Foreground="{StaticResource AccentColor}" Margin="0,0,0,5"/>
-                                    <TextBlock Text="Personalize Windows appearance and theming (System &amp; App level)." Foreground="#AAAAAA" Margin="0,0,0,10"/>
-                                    
-                                    <!-- Dark Mode Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Dark Mode &amp; Theme" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkDarkSystem" Content="Enable Dark Mode for Windows (Taskbar, Start Menu)" ToolTip="Forces the Windows OS UI elements to use dark theme." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkDarkApps" Content="Enable Dark Mode for Default Apps" ToolTip="Forces supported applications and Explorer to use dark theme." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
 
-                                    <!-- Visual Effects Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Visual Effects &amp; Colors" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkDisableTransparency" Content="Disable Transparency Effects" ToolTip="Disables acrylic/blur effects across Windows. This can improve UI performance." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkTaskbarAccent" Content="Show Accent Color on Start Menu, Taskbar, and Action Center" ToolTip="Applies your current accent color to the Start menu and Taskbar backgrounds." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkTitlebarAccent" Content="Show Accent Color on Title Bars and Window Borders" ToolTip="Applies your current accent color to application window title bars and borders." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-                                    
-                                    <!-- Taskbar Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Taskbar Preferences" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkTaskbarLeft" Content="Align Taskbar to the Left (Windows 11)" ToolTip="Moves the Windows 11 Start Menu and taskbar icons to the left side." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkHideSearch" Content="Hide Search on Taskbar" ToolTip="Removes the Search box or icon from the taskbar." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkHideTaskView" Content="Hide Task View Button" ToolTip="Removes the Task View (virtual desktops) button from the taskbar." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkHideChat" Content="Hide Chat Button (Windows 11)" ToolTip="Removes the Microsoft Teams Chat button from the taskbar." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-                                    
-                                    <!-- Start Menu Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Start Menu Preferences" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkStartMorePins" Content="Show More Pins (Windows 11)" ToolTip="Changes the Start Menu layout to show more pinned apps and fewer recommendations." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkStartHideRecentApps" Content="Hide Recently Added Apps" ToolTip="Removes the 'Recently added' list from the Start Menu." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkStartHideMostUsed" Content="Hide Most Used Apps" ToolTip="Removes the 'Most used' list from the Start Menu." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkStartHideRecentDocs" Content="Hide Recommended/Recent Files" ToolTip="Hides recently opened items in the Start Menu, Jump Lists, and File Explorer." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-                                    
-                                    <!-- File Explorer Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="File Explorer Preferences" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkExpHidden" Content="Show Hidden Files, Folders, and Drives" ToolTip="Displays files and folders that are marked as hidden by the system." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkExpExt" Content="Show File Extensions for Known File Types" ToolTip="Displays the file extensions (like .txt, .exe) at the end of file names." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkExpThisPC" Content="Open File Explorer to 'This PC'" ToolTip="Changes the default opening folder of File Explorer from 'Home' or 'Quick Access' to 'This PC'." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkExpCompact" Content="Enable Compact View" ToolTip="Decreases space between items in File Explorer to show more files at once." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkExpClassicMenu" Content="Use Classic Context Menu (Windows 11)" ToolTip="Restores the classic Windows 10 full right-click menu in File Explorer (Requires Explorer restart)." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
+                    <!-- Row 0: Search, Filter, Presets & Config Toolbar -->
+                    <Border Grid.Row="0" Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="10" Margin="0,0,0,8">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <!-- Search + Filter + Utility Actions -->
+                            <Grid Grid.Row="0" Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <DockPanel Grid.Column="0" Margin="0,0,8,0">
+                                    <Button Name="OptimizeSearchClearBtn" DockPanel.Dock="Right" Content="Clear" Padding="8,4" Margin="4,0,0,0" ToolTip="Clear search filter"/>
+                                    <TextBox Name="OptimizeSearchBox" Padding="6,4" VerticalContentAlignment="Center" ToolTip="Search across all 500+ Optimize &amp; Customize settings by name, description, group, or registry path"/>
+                                </DockPanel>
+                                <ComboBox Name="OptimizeFilterCombo" Grid.Column="1" Width="175" Margin="0,0,8,0" SelectedIndex="0" VerticalContentAlignment="Center">
+                                    <ComboBoxItem Content="All Settings" Tag="All"/>
+                                    <ComboBoxItem Content="Pending Changes" Tag="Pending"/>
+                                    <ComboBoxItem Content="Has Recommended" Tag="Recommended"/>
+                                    <ComboBoxItem Content="Differs from Default" Tag="DiffDefault"/>
+                                </ComboBox>
+                                <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="0,0,8,0">
+                                    <Button Name="BtnOptExport" Content="Export JSON" Padding="10,4" Margin="0,0,5,0" ToolTip="Export current/pending Optimize &amp; Customize configuration to a JSON file"/>
+                                    <Button Name="BtnOptImport" Content="Import JSON" Padding="10,4" ToolTip="Import an Optimize &amp; Customize configuration JSON file as pending changes"/>
                                 </StackPanel>
-                            </ScrollViewer>
-                        </TabItem>
+                                <Button Name="BtnOptRestartExplorer" Grid.Column="3" Content="Restart Explorer" Padding="10,4" ToolTip="Restart explorer.exe to immediately apply Taskbar, Start Menu, and File Explorer changes"/>
+                            </Grid>
 
-                        <!-- Privacy & Ads Sub-Tab -->
-                        <TabItem Header="Privacy &amp; Ads">
+                            <!-- Quick Presets Row -->
+                            <WrapPanel Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="Presets:" Foreground="#AAAAAA" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <Button Name="BtnOptWinhanceRec" Content="Winhance Recommended (Category)" Padding="10,4" Margin="0,0,6,0" Foreground="#4ADE80" ToolTip="Stage Winhance's recommended values for the currently selected category"/>
+                                <Button Name="BtnOptResetCat" Content="Windows Defaults (Category)" Padding="10,4" Margin="0,0,12,0" ToolTip="Stage Windows out-of-the-box default values for the currently selected category"/>
+                                <TextBlock Text="Privacy:" Foreground="#AAAAAA" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <Button Name="BtnPrivacyMinimal" Content="Minimal" Padding="10,4" Margin="0,0,5,0" ToolTip="Stage basic telemetry &amp; OS ad blockers without breaking functionality"/>
+                                <Button Name="BtnPrivacyStandard" Content="Standard (Rec)" Padding="10,4" Margin="0,0,5,0" Foreground="#6BA4FF" ToolTip="Stage balanced privacy, AI telemetry, and ad/suggestion blocking"/>
+                                <Button Name="BtnPrivacyMaximal" Content="Maximal" Padding="10,4" Foreground="#FF6B6B" ToolTip="Stage all privacy, AI, security telemetry, and O&amp;O hardware permission restrictions"/>
+                            </WrapPanel>
+                        </Grid>
+                    </Border>
+
+                    <!-- Row 1: Standard User Warning -->
+                    <Border Name="OptimizeAdminWarning" Grid.Row="1" Background="#3B2323" BorderBrush="#FF6B6B" BorderThickness="1" CornerRadius="4" Padding="8,5" Margin="0,0,0,8" Visibility="Collapsed">
+                        <TextBlock Text="Running as Standard User: User-level (HKCU) customizations are enabled. System-level (HKLM, Services, Tasks, Power) settings require Administrator privileges and are locked." Foreground="#FFA8A8" TextWrapping="Wrap" FontSize="12"/>
+                    </Border>
+
+                    <!-- Row 2: Sidebar + Dynamic Settings Canvas -->
+                    <Grid Grid.Row="2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="235"/>
+                            <ColumnDefinition Width="10"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Left Category Sidebar -->
+                        <Border Grid.Column="0" Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="6">
                             <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                <StackPanel Margin="5,10,5,15">
-                                    <TextBlock Text="Privacy &amp; Ad Blocker" FontWeight="Bold" FontSize="18" Foreground="{StaticResource AccentColor}" Margin="0,0,0,5"/>
-                                    <TextBlock Text="Toggle the switches below to disable telemetry tracking and system-wide advertisements. Hover over an item for details." Foreground="#AAAAAA" Margin="0,0,0,10"/>
-                                    <TextBlock Name="PrivacyAdminWarning" Text="Administrator privileges are required to apply system-level privacy settings." Foreground="#FF6B6B" FontWeight="SemiBold" Visibility="Collapsed" Margin="0,0,0,15"/>
-                                    
-                                    <!-- Templates Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Privacy Templates" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <TextBlock Text="Quickly apply predefined combinations of privacy settings." Foreground="#AAAAAA" Margin="0,0,0,10"/>
-                                            <WrapPanel>
-                                                <Button Name="BtnPrivacyMinimal" Content="Minimal" ToolTip="Disables basic telemetry and OS ads without breaking functionality." Padding="15,8" Margin="0,0,10,0"/>
-                                                <Button Name="BtnPrivacyStandard" Content="Standard (Recommended)" ToolTip="Balances privacy and usability. Disables tracking, AI telemetry, and suggestions." Padding="15,8" Margin="0,0,10,0" Foreground="#6BA4FF"/>
-                                                <Button Name="BtnPrivacyMaximal" Content="Maximal" ToolTip="Disables all tracking, telemetry, AI, app permissions, and background features." Padding="15,8" Foreground="#FF6B6B"/>
-                                            </WrapPanel>
-                                        </StackPanel>
-                                    </Border>
-
-                                    <!-- Telemetry Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Telemetry &amp; Data Collection" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkTelemetry" Content="Disable Diagnostic Data &amp; Telemetry (DiagTrack)" ToolTip="Stops Windows from sending diagnostic data, typing data, and usage metrics to Microsoft." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkLocation" Content="Disable System-wide Location Services" ToolTip="Prevents Windows and apps from accessing your device's geographical location." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkActivity" Content="Disable Activity History &amp; Timeline Tracking" ToolTip="Stops Windows from tracking the files you open and websites you visit in the Timeline." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkAppLaunch" Content="Disable App Launch Tracking (Start/Search history)" ToolTip="Prevents Windows from personalizing your Start menu based on the apps you launch." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkLanguage" Content="Disable Language List Website Access" ToolTip="Prevents websites from seeing your locally installed languages." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkSpeech" Content="Disable Online Speech Recognition" ToolTip="Disables cloud-based speech recognition services used for dictation and Cortana." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkTailoredExp" Content="Disable Tailored Experiences (Diagnostic data-based ads)" ToolTip="Stops Microsoft from using your diagnostic data to offer tailored tips, ads, and recommendations." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkWER" Content="Disable Windows Error Reporting (Prevent crash dump uploads)" ToolTip="Stops Windows from automatically uploading crash dumps and error logs to Microsoft." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkFeedback" Content="Disable Feedback Prompts (Stop Microsoft surveys)" ToolTip="Disables those annoying 'How likely are you to recommend Windows?' popup surveys." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-
-                                    <!-- O&O App Privacy Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="App Permissions &amp; Hardware Access" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkAppCamera" Content="Deny Apps Access to Camera" ToolTip="Prevents Windows apps from using your camera." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkAppMic" Content="Deny Apps Access to Microphone" ToolTip="Prevents Windows apps from using your microphone." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkAppAccountInfo" Content="Deny Apps Access to Account Info" ToolTip="Prevents apps from accessing your account name, picture, and other info." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkAppContacts" Content="Deny Apps Access to Contacts" ToolTip="Prevents Windows apps from reading your contacts list." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkAppCalendar" Content="Deny Apps Access to Calendar" ToolTip="Prevents Windows apps from reading your calendar events." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkAppEmail" Content="Deny Apps Access to Email" ToolTip="Prevents Windows apps from accessing and reading your emails." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkAppCallHistory" Content="Deny Apps Access to Call History" ToolTip="Prevents Windows apps from accessing your phone call history." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkAppTasks" Content="Deny Apps Access to Tasks" ToolTip="Prevents Windows apps from accessing your task lists." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkAppMessages" Content="Deny Apps Access to Messages" ToolTip="Prevents Windows apps from reading or sending SMS/MMS messages." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-                                    
-                                    <!-- O&O Security & Updates Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Security Telemetry &amp; Updates" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkDefenderTelemetry" Content="Disable Windows Defender Telemetry (MAPS/Spynet)" ToolTip="Stops Defender from sending telemetry and sample files to Microsoft." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkSmartScreen" Content="Disable SmartScreen Filter" ToolTip="Disables the SmartScreen filter which sends visited URLs and downloaded file hashes to Microsoft." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkP2PUpdate" Content="Disable Windows Update Peer-to-Peer (Delivery Optimization)" ToolTip="Stops your PC from uploading Windows Updates to other PCs on the internet." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkCortana" Content="Disable Cortana (Legacy)" ToolTip="Completely disables the Cortana assistant." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkCEIP" Content="Disable Customer Experience Improvement Program (CEIP)" ToolTip="Stops Windows and installed programs from participating in the CEIP data collection." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkHandwriting" Content="Disable Typing and Inking Telemetry" ToolTip="Stops Microsoft from collecting your handwriting, typing, and dictation samples." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkAutoDriverUpdate" Content="Disable Automatic Driver Updates via Windows Update" ToolTip="Prevents Windows Update from automatically overwriting your hardware drivers." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-                                    
-                                    <!-- O&O Edge Privacy Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Microsoft Edge Privacy (O&amp;O)" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkEdgeTelemetry" Content="Disable Edge Telemetry &amp; Site Tracking" ToolTip="Stops MS Edge from sending browsing data and usage metrics to Microsoft." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkEdgeCopilot" Content="Disable Edge Copilot / Discover Sidebar" ToolTip="Removes the Bing Copilot 'B' icon and sidebar from Microsoft Edge." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkEdgeSearchAds" Content="Disable Edge Search Suggestions" ToolTip="Prevents your keystrokes in the address bar from being sent to the search engine for suggestions." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-                                    
-                                    <!-- Ads Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="System Annoyances &amp; Ads" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkWorkplace" Content="Block 'Allow organization to manage device' Prompts" ToolTip="Stops the 'Allow my organization to manage my device' prompt when signing into work/school accounts." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkOneDrive" Content="Disable OneDrive Automatic Folder Backups" ToolTip="Prevents OneDrive from automatically hijacking your Desktop, Documents, and Pictures folders for backup." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkBingSearch" Content="Disable Bing Web Search in Start Menu" ToolTip="Removes Bing web search results from the Start Menu, making local searches much faster and private." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkStartAds" Content="Disable Start Menu Suggestions (Promoted apps)" ToolTip="Removes 'suggested' (promoted) apps from appearing in your Start Menu." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkLockScreenAds" Content="Disable Lock Screen Tips &amp; Fun Facts (Spotlight ads)" ToolTip="Disables tips, tricks, and promotional content on the Windows Lock Screen." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkExplorerAds" Content="Disable File Explorer Notifications (OneDrive/Office 365 banners)" ToolTip="Disables promotional banners (like Office 365 offers) inside File Explorer." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkWelcomeExp" Content="Disable Windows Welcome Experience (Post-update nagging)" ToolTip="Stops the 'Let's finish setting up your device' full-screen prompt after major Windows updates." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkAdId" Content="Disable Advertising ID (Targeted app ads)" ToolTip="Prevents apps from using a unique advertising ID to show you targeted ads." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-
-                                    <!-- AI & Features Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Windows Features, Security &amp; AI" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkBitLocker" Content="Prevent BitLocker Auto-Encryption (Windows 11)" ToolTip="(Windows 11) Prevents Windows from automatically encrypting your drives, which can slightly reduce SSD performance." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkCopilot" Content="Disable Windows Copilot &amp; AI Features" ToolTip="Removes the Windows Copilot icon and disables its integrated AI features." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkWidgets" Content="Disable Taskbar Widgets / News &amp; Interests" ToolTip="Removes the News &amp; Interests or Widgets panel from the Taskbar." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkMaintenance" Content="Disable Automatic System Maintenance" ToolTip="Stops Windows from running defrags, scans, and updates while the PC is idle." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-
-                                    <!-- Bloatware Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Automatic Installations" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkConsumer" Content="Disable Windows Consumer Features (Prevents Candy Crush/TikTok auto-installs)" ToolTip="Prevents Windows from automatically downloading bloatware like Candy Crush or TikTok on new accounts." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-                                    
-                                    <!-- Network Box -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Network &amp; Remote Access" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkWifiSense" Content="Disable Wi-Fi Sense (Stops background open-network connections)" ToolTip="Stops your PC from automatically connecting to suggested open hotspots." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkRemoteAssist" Content="Disable Remote Assistance Connections" ToolTip="Disables the legacy Remote Assistance feature to reduce background listening ports." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-                                </StackPanel>
+                                <StackPanel Name="OptimizeSidebarPanel"/>
                             </ScrollViewer>
-                        </TabItem>
-                        
-                        <!-- Performance & Gaming Sub-Tab -->
-                        <TabItem Header="Performance">
-                            <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                <StackPanel Margin="5,10,5,15">
-                                    <TextBlock Text="Gaming &amp; Performance" FontWeight="Bold" FontSize="18" Foreground="{StaticResource AccentColor}" Margin="0,0,0,5"/>
-                                    <TextBlock Text="Maximize your system's hardware potential, reduce input lag, and eliminate stutters. Hover over an item for details." Foreground="#AAAAAA" Margin="0,0,0,10"/>
-                                    <TextBlock Name="PerfAdminWarning" Text="Administrator privileges are required to apply system-level performance settings." Foreground="#FF6B6B" FontWeight="SemiBold" Visibility="Collapsed" Margin="0,0,0,15"/>
-                                    
-                                    <!-- Gaming & CPU -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Gaming &amp; Processing" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkGameMode" Content="Enable Windows Game Mode" ToolTip="Stops background activities (like Windows Update) and allocates more system resources to your active game." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkCpuPriority" Content="Optimize CPU/GPU Priority &amp; System Responsiveness for Gaming" ToolTip="Adjusts Windows thread scheduling to prioritize foreground gaming apps over background tasks." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkHwSchMode" Content="Enable Hardware-Accelerated GPU Scheduling (HAGS) (Requires Restart)" ToolTip="Offloads memory management from the CPU to the GPU, improving framerates and lowering latency." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkFSO" Content="Disable Fullscreen Optimizations (Fixes stutters in older games)" ToolTip="Disables Fullscreen Optimizations globally. This can fix micro-stutters and input lag in older DirectX 9/11 games." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkGameDVR" Content="Disable Xbox Game DVR &amp; Game Bar (Reduces background usage)" ToolTip="Disables the Xbox background recording service to free up CPU/GPU resources and reduce stuttering." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-                                    
-                                    <!-- Input & UI Responsiveness -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="Input &amp; UI Responsiveness" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkMouseAccel" Content="Disable Enhance Pointer Precision (Mouse Acceleration) (Requires Restart)" ToolTip="Disables 'Enhance Pointer Precision', ensuring 1:1 raw mouse input for consistent aiming in FPS games." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkMenuDelay" Content="Disable Menu Show Delay (Instant menus)" ToolTip="Changes the default 400ms delay to 0ms so right-click context menus and submenus open instantly." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkStartupDelay" Content="Disable Startup Delay for Apps (Faster boot login)" ToolTip="Removes the default 10-second delay Windows adds before launching your startup apps, speeding up login." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-                                    
-                                    <!-- System & Network -->
-                                    <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
-                                        <StackPanel>
-                                            <TextBlock Text="System &amp; Network Background Tasks" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
-                                            <CheckBox Name="ChkBackgroundApps" Content="Disable Apps Running in Background" ToolTip="Stops UWP (Store) apps from running, updating, and sending notifications in the background while closed." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkNetworkThrottling" Content="Disable Network Throttling for Gaming" ToolTip="Removes the default limit on network packet processing, improving latency and ping for online games." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                            <CheckBox Name="ChkStorageSense" Content="Enable Storage Sense (Auto-cleanup)" ToolTip="Automatically cleans up temporary files and the recycle bin when disk space runs low." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
-                                        </StackPanel>
-                                    </Border>
-                                </StackPanel>
-                            </ScrollViewer>
-                        </TabItem>
-                    </TabControl>
-                    
-                    <!-- Action Buttons -->
-                    <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
-                        <CheckBox Name="CreateRestorePointOptimizeCheck" Content="Create Restore Point" IsChecked="True" VerticalAlignment="Center" Margin="0,0,15,0" Foreground="{StaticResource TextForeground}"/>
-                        <Button Name="RefreshOptimizeBtn" Content="Refresh Status" Padding="15,8" Margin="0,0,10,0"/>
-                        <Button Name="ApplyOptimizeBtn" Content="Apply Optimizations" Padding="15,8" Width="200" FontWeight="Bold" Foreground="#FF6B6B"/>
-                    </StackPanel>
+                        </Border>
+
+                        <!-- Right Settings Host -->
+                        <Border Grid.Column="2" Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="12">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                </Grid.RowDefinitions>
+
+                                <!-- Category Header -->
+                                <DockPanel Grid.Row="0" Margin="0,0,0,10">
+                                    <TextBlock Name="OptimizeCatCount" DockPanel.Dock="Right" Text="" Foreground="#888888" VerticalAlignment="Center" FontSize="12"/>
+                                    <StackPanel>
+                                        <TextBlock Name="OptimizeCatTitle" Text="Privacy &amp; Security" FontWeight="Bold" FontSize="17" Foreground="{StaticResource AccentColor}"/>
+                                        <TextBlock Name="OptimizeCatDesc" Text="Loading Optimize &amp; Customize catalog..." Foreground="#AAAAAA" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </DockPanel>
+
+                                <!-- Scrollable Group Expanders -->
+                                <ScrollViewer Name="OptimizeSettingsScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
+                                    <StackPanel Name="OptimizeSettingsPanel"/>
+                                </ScrollViewer>
+                            </Grid>
+                        </Border>
+                    </Grid>
+
+                    <!-- Row 3: Bottom Action Bar -->
+                    <DockPanel Grid.Row="3" Margin="0,10,0,0">
+                        <TextBlock Name="OptimizePendingLabel" DockPanel.Dock="Left" Text="No pending changes" Foreground="#AAAAAA" VerticalAlignment="Center" FontWeight="SemiBold"/>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <CheckBox Name="CreateRestorePointOptimizeCheck" Content="Create Restore Point" IsChecked="True" VerticalAlignment="Center" Margin="0,0,14,0" Foreground="{StaticResource TextForeground}"/>
+                            <Button Name="DiscardOptimizeBtn" Content="Discard Pending" Padding="12,8" Margin="0,0,8,0" IsEnabled="False"/>
+                            <Button Name="RefreshOptimizeBtn" Content="Refresh Status" Padding="14,8" Margin="0,0,8,0"/>
+                            <Button Name="ApplyOptimizeBtn" Content="Apply Changes" Padding="16,8" Width="170" FontWeight="Bold" Foreground="#FF6B6B" IsEnabled="False"/>
+                        </StackPanel>
+                    </DockPanel>
                 </Grid>
             </TabItem>
 
@@ -4694,147 +5768,810 @@ function Update-PowerToggles {
     $PowerBlockedWarning.Visibility = if ($hypervisor -and -not $hib) { 'Visible' } else { 'Collapsed' }
 }
 
-# Privacy & Optimize UI Map
-$PrivacyAdminWarning = $Window.FindName("PrivacyAdminWarning")
-$PerfAdminWarning = $Window.FindName("PerfAdminWarning")
-
-$BtnPrivacyMinimal = $Window.FindName("BtnPrivacyMinimal")
-$BtnPrivacyStandard = $Window.FindName("BtnPrivacyStandard")
-$BtnPrivacyMaximal = $Window.FindName("BtnPrivacyMaximal")
-
-# Customization Checkboxes
-$ChkDarkSystem = $Window.FindName("ChkDarkSystem")
-$ChkDarkApps = $Window.FindName("ChkDarkApps")
-$ChkDisableTransparency = $Window.FindName("ChkDisableTransparency")
-$ChkTaskbarAccent = $Window.FindName("ChkTaskbarAccent")
-$ChkTitlebarAccent = $Window.FindName("ChkTitlebarAccent")
-$ChkTaskbarLeft = $Window.FindName("ChkTaskbarLeft")
-$ChkHideSearch = $Window.FindName("ChkHideSearch")
-$ChkHideTaskView = $Window.FindName("ChkHideTaskView")
-$ChkHideChat = $Window.FindName("ChkHideChat")
-$ChkStartMorePins = $Window.FindName("ChkStartMorePins")
-$ChkStartHideRecentApps = $Window.FindName("ChkStartHideRecentApps")
-$ChkStartHideMostUsed = $Window.FindName("ChkStartHideMostUsed")
-$ChkStartHideRecentDocs = $Window.FindName("ChkStartHideRecentDocs")
-$ChkExpHidden = $Window.FindName("ChkExpHidden")
-$ChkExpExt = $Window.FindName("ChkExpExt")
-$ChkExpThisPC = $Window.FindName("ChkExpThisPC")
-$ChkExpCompact = $Window.FindName("ChkExpCompact")
-$ChkExpClassicMenu = $Window.FindName("ChkExpClassicMenu")
-
-# Privacy Checkboxes
-$ChkTelemetry = $Window.FindName("ChkTelemetry")
-$ChkLocation = $Window.FindName("ChkLocation")
-$ChkActivity = $Window.FindName("ChkActivity")
-$ChkAppLaunch = $Window.FindName("ChkAppLaunch")
-$ChkLanguage = $Window.FindName("ChkLanguage")
-$ChkSpeech = $Window.FindName("ChkSpeech")
-$ChkTailoredExp = $Window.FindName("ChkTailoredExp")
-$ChkWER = $Window.FindName("ChkWER")
-$ChkFeedback = $Window.FindName("ChkFeedback")
-$ChkWorkplace = $Window.FindName("ChkWorkplace")
-$ChkOneDrive = $Window.FindName("ChkOneDrive")
-$ChkBingSearch = $Window.FindName("ChkBingSearch")
-$ChkStartAds = $Window.FindName("ChkStartAds")
-$ChkLockScreenAds = $Window.FindName("ChkLockScreenAds")
-$ChkExplorerAds = $Window.FindName("ChkExplorerAds")
-$ChkWelcomeExp = $Window.FindName("ChkWelcomeExp")
-$ChkAdId = $Window.FindName("ChkAdId")
-$ChkBitLocker = $Window.FindName("ChkBitLocker")
-$ChkCopilot = $Window.FindName("ChkCopilot")
-$ChkWidgets = $Window.FindName("ChkWidgets")
-$ChkMaintenance = $Window.FindName("ChkMaintenance")
-$ChkConsumer = $Window.FindName("ChkConsumer")
-$ChkWifiSense = $Window.FindName("ChkWifiSense")
-$ChkRemoteAssist = $Window.FindName("ChkRemoteAssist")
-
-# O&O Privacy Checkboxes
-$ChkAppCamera = $Window.FindName("ChkAppCamera")
-$ChkAppMic = $Window.FindName("ChkAppMic")
-$ChkAppAccountInfo = $Window.FindName("ChkAppAccountInfo")
-$ChkAppContacts = $Window.FindName("ChkAppContacts")
-$ChkAppCalendar = $Window.FindName("ChkAppCalendar")
-$ChkAppEmail = $Window.FindName("ChkAppEmail")
-$ChkAppCallHistory = $Window.FindName("ChkAppCallHistory")
-$ChkAppTasks = $Window.FindName("ChkAppTasks")
-$ChkAppMessages = $Window.FindName("ChkAppMessages")
-$ChkDefenderTelemetry = $Window.FindName("ChkDefenderTelemetry")
-$ChkSmartScreen = $Window.FindName("ChkSmartScreen")
-$ChkP2PUpdate = $Window.FindName("ChkP2PUpdate")
-$ChkCortana = $Window.FindName("ChkCortana")
-$ChkCEIP = $Window.FindName("ChkCEIP")
-$ChkHandwriting = $Window.FindName("ChkHandwriting")
-$ChkAutoDriverUpdate = $Window.FindName("ChkAutoDriverUpdate")
-$ChkEdgeTelemetry = $Window.FindName("ChkEdgeTelemetry")
-$ChkEdgeCopilot = $Window.FindName("ChkEdgeCopilot")
-$ChkEdgeSearchAds = $Window.FindName("ChkEdgeSearchAds")
-
-# Performance Checkboxes
-$ChkGameMode = $Window.FindName("ChkGameMode")
-$ChkCpuPriority = $Window.FindName("ChkCpuPriority")
-$ChkHwSchMode = $Window.FindName("ChkHwSchMode")
-$ChkFSO = $Window.FindName("ChkFSO")
-$ChkGameDVR = $Window.FindName("ChkGameDVR")
-$ChkMouseAccel = $Window.FindName("ChkMouseAccel")
-$ChkMenuDelay = $Window.FindName("ChkMenuDelay")
-$ChkStartupDelay = $Window.FindName("ChkStartupDelay")
-$ChkBackgroundApps = $Window.FindName("ChkBackgroundApps")
-$ChkNetworkThrottling = $Window.FindName("ChkNetworkThrottling")
-$ChkStorageSense = $Window.FindName("ChkStorageSense")
-
-$RefreshOptimizeBtn = $Window.FindName("RefreshOptimizeBtn")
-$ApplyOptimizeBtn = $Window.FindName("ApplyOptimizeBtn")
+# --- Optimize & Customize Dynamic UI Controller ---
+$OptimizeSearchBox        = $Window.FindName("OptimizeSearchBox")
+$OptimizeSearchClearBtn   = $Window.FindName("OptimizeSearchClearBtn")
+$OptimizeFilterCombo      = $Window.FindName("OptimizeFilterCombo")
+$BtnOptExport             = $Window.FindName("BtnOptExport")
+$BtnOptImport             = $Window.FindName("BtnOptImport")
+$BtnOptRestartExplorer    = $Window.FindName("BtnOptRestartExplorer")
+$BtnOptWinhanceRec        = $Window.FindName("BtnOptWinhanceRec")
+$BtnOptResetCat           = $Window.FindName("BtnOptResetCat")
+$BtnPrivacyMinimal        = $Window.FindName("BtnPrivacyMinimal")
+$BtnPrivacyStandard       = $Window.FindName("BtnPrivacyStandard")
+$BtnPrivacyMaximal        = $Window.FindName("BtnPrivacyMaximal")
+$OptimizeAdminWarning     = $Window.FindName("OptimizeAdminWarning")
+$OptimizeSidebarPanel     = $Window.FindName("OptimizeSidebarPanel")
+$OptimizeCatTitle         = $Window.FindName("OptimizeCatTitle")
+$OptimizeCatDesc          = $Window.FindName("OptimizeCatDesc")
+$OptimizeCatCount         = $Window.FindName("OptimizeCatCount")
+$OptimizeSettingsScroll   = $Window.FindName("OptimizeSettingsScroll")
+$OptimizeSettingsPanel    = $Window.FindName("OptimizeSettingsPanel")
+$OptimizePendingLabel     = $Window.FindName("OptimizePendingLabel")
 $CreateRestorePointOptimizeCheck = $Window.FindName("CreateRestorePointOptimizeCheck")
+$DiscardOptimizeBtn       = $Window.FindName("DiscardOptimizeBtn")
+$RefreshOptimizeBtn       = $Window.FindName("RefreshOptimizeBtn")
+$ApplyOptimizeBtn         = $Window.FindName("ApplyOptimizeBtn")
+$CreateRestorePointUpdateCheck   = $Window.FindName("CreateRestorePointUpdateCheck")
 
-$CreateRestorePointUpdateCheck = $Window.FindName("CreateRestorePointUpdateCheck")
+$script:OptimizeCatalog         = Get-OptimizeCatalog
+$script:OptimizeBuildNum        = Get-WindowsBuildNumber
+$script:OptimizeSelectedCat     = 'Privacy'
+$script:OptimizeCurrentStates   = @{}
+$script:OptimizePendingChanges  = @{}
+$script:OptimizePowerCache      = $null
+$script:OptimizeStatesLoaded    = $false
+$script:OptimizeSidebarButtons  = @{}
+$script:SuppressOptimizeEvents  = $false
+$script:OptimizeDynamicLists    = @{}
 
-# --- Privacy Templates Logic ---
-$AllPrivacyChecks = @(
-    $ChkTelemetry, $ChkLocation, $ChkActivity, $ChkAppLaunch, $ChkLanguage, $ChkSpeech, $ChkTailoredExp, 
-    $ChkWER, $ChkFeedback, $ChkWorkplace, $ChkOneDrive, $ChkBingSearch, $ChkStartAds, $ChkLockScreenAds, 
-    $ChkExplorerAds, $ChkWelcomeExp, $ChkAdId, $ChkBitLocker, $ChkCopilot, $ChkWidgets, $ChkMaintenance, 
-    $ChkConsumer, $ChkWifiSense, $ChkRemoteAssist,
-    $ChkAppCamera, $ChkAppMic, $ChkAppAccountInfo, $ChkAppContacts, $ChkAppCalendar, $ChkAppEmail, 
-    $ChkAppCallHistory, $ChkAppTasks, $ChkAppMessages,
-    $ChkDefenderTelemetry, $ChkSmartScreen, $ChkP2PUpdate, $ChkCortana, $ChkCEIP, $ChkHandwriting, 
-    $ChkAutoDriverUpdate, $ChkEdgeTelemetry, $ChkEdgeCopilot, $ChkEdgeSearchAds
-)
+$script:BrushConverter = New-Object System.Windows.Media.BrushConverter
+$script:OptBrushAccent    = $Window.Resources["AccentColor"]
+$script:OptBrushBg        = $Window.Resources["ControlBackground"]
+$script:OptBrushBorder    = $Window.Resources["ControlBorder"]
+$script:OptBrushFg        = $Window.Resources["TextForeground"]
+$script:OptBrushMuted     = $script:BrushConverter.ConvertFromString("#AAAAAA")
+$script:OptBrushDim       = $script:BrushConverter.ConvertFromString("#777777")
+$script:OptBrushPendingBg = $script:BrushConverter.ConvertFromString("#253042")
+$script:OptBrushWarn      = $script:BrushConverter.ConvertFromString("#FBBF24")
+$script:OptBrushAdmin     = $script:BrushConverter.ConvertFromString("#F87171")
+$script:OptBrushRec       = $script:BrushConverter.ConvertFromString("#4ADE80")
+$script:OptBrushRowBg     = $script:BrushConverter.ConvertFromString("#222226")
+$script:OptBrushSideSel   = $script:BrushConverter.ConvertFromString("#005A9E")
 
+function Get-OptimizeDynamicOptions {
+    param([string]$SettingId)
+    if ($script:OptimizeDynamicLists.ContainsKey($SettingId)) {
+        return $script:OptimizeDynamicLists[$SettingId]
+    }
+    $list = @()
+    try {
+        switch ($SettingId) {
+            'region-time-zone' {
+                $list = [TimeZoneInfo]::GetSystemTimeZones() | ForEach-Object { [PSCustomObject]@{ Value = $_.Id; Label = $_.DisplayName } }
+            }
+            'region-format' {
+                $list = [System.Globalization.CultureInfo]::GetCultures([System.Globalization.CultureTypes]::SpecificCultures) |
+                    Sort-Object DisplayName | ForEach-Object { [PSCustomObject]@{ Value = $_.Name; Label = "$($_.DisplayName) ($($_.Name))" } }
+            }
+            'region-system-locale' {
+                $list = [System.Globalization.CultureInfo]::GetCultures([System.Globalization.CultureTypes]::SpecificCultures) |
+                    Sort-Object DisplayName | ForEach-Object { [PSCustomObject]@{ Value = $_.Name; Label = "$($_.DisplayName) ($($_.Name))" } }
+            }
+            'region-display-language' {
+                $langs = Get-WinUserLanguageList -ErrorAction SilentlyContinue
+                $list = @($langs | ForEach-Object { [PSCustomObject]@{ Value = $_.LanguageTag; Label = "$($_.EnglishName) ($($_.LanguageTag))" } })
+            }
+            'region-short-date' {
+                $list = @(
+                    'M/d/yyyy','MM/dd/yyyy','d/M/yyyy','dd/MM/yyyy','yyyy-MM-dd','dd-MMM-yy','dd.MM.yyyy'
+                ) | ForEach-Object { [PSCustomObject]@{ Value = $_; Label = $_ } }
+            }
+            'region-home-location' {
+                $curGeo = try { (Get-WinHomeLocation -ErrorAction Stop).GeoId } catch { 244 }
+                $common = @(
+                    @{ V='244'; L='United States (244)' }, @{ V='242'; L='United Kingdom (242)' },
+                    @{ V='39';  L='Canada (39)' },         @{ V='12';  L='Australia (12)' },
+                    @{ V='94';  L='Germany (94)' },        @{ V='84';  L='France (84)' },
+                    @{ V='122'; L='Japan (122)' },         @{ V='227'; L='Thailand (227)' },
+                    @{ V='215'; L='Singapore (215)' },     @{ V='111'; L='Indonesia (111)' },
+                    @{ V='113'; L='India (113)' },         @{ V='32';  L='Brazil (32)' }
+                )
+                $list = @($common | ForEach-Object { [PSCustomObject]@{ Value = $_.V; Label = $_.L } })
+                if (-not ($list | Where-Object { $_.Value -eq "$curGeo" })) {
+                    $list = @([PSCustomObject]@{ Value = "$curGeo"; Label = "Current GeoID ($curGeo)" }) + $list
+                }
+            }
+        }
+    } catch {}
+    $script:OptimizeDynamicLists[$SettingId] = $list
+    return $list
+}
+
+function Format-OptimizeSettingTooltip {
+    param($Setting, $Matrix)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("$($Setting.n)")
+    if ($Setting.d) { [void]$sb.AppendLine($Setting.d) }
+    if ($Setting.PSObject.Properties['w'] -and @($Setting.w).Count -gt 0) {
+        [void]$sb.AppendLine("")
+        foreach ($w in @($Setting.w)) { [void]$sb.AppendLine("[WARNING] $w") }
+    }
+    if ($null -ne $Matrix) {
+        $recOpt = @($Matrix.op) | Where-Object { $_.PSObject.Properties['r'] -and $_.r -eq 1 } | Select-Object -First 1
+        $defOpt = @($Matrix.op) | Where-Object { $_.PSObject.Properties['d'] -and $_.d -eq 1 } | Select-Object -First 1
+        if ($recOpt -or $defOpt) {
+            [void]$sb.AppendLine("")
+            if ($recOpt) { [void]$sb.AppendLine("Winhance Recommended: $($recOpt.l)") }
+            if ($defOpt) { [void]$sb.AppendLine("Windows Default: $($defOpt.l)") }
+        }
+        $tgs = @($Matrix.tg)
+        if ($tgs.Count -gt 0) {
+            [void]$sb.AppendLine("")
+            [void]$sb.AppendLine("Targets:")
+            foreach ($t in ($tgs | Select-Object -First 5)) {
+                if ($t.k -eq 'Registry') { [void]$sb.AppendLine("  Reg: $($t.p)\$($t.n) ($($t.t))") }
+                elseif ($t.k -eq 'ScheduledTask') { [void]$sb.AppendLine("  Task: $($t.p)") }
+                elseif ($t.k -eq 'Power') { [void]$sb.AppendLine("  PowerCfg: $($t.sg) / $($t.st)") }
+                elseif ($t.k -eq 'PowerPlan') { [void]$sb.AppendLine("  Power Plan GUID") }
+            }
+            if ($tgs.Count -gt 5) { [void]$sb.AppendLine("  ... (+$($tgs.Count - 5) more)") }
+        }
+        if ($Matrix.PSObject.Properties['rr'] -and $Matrix.rr) {
+            [void]$sb.AppendLine("")
+            [void]$sb.AppendLine("Note: Requires $($Matrix.rr) restart to take full effect.")
+        }
+    }
+    return $sb.ToString().TrimEnd()
+}
+
+function Set-OptimizePendingValue {
+    param([string]$SettingId, $Value)
+    $cur = if ($script:OptimizeCurrentStates.ContainsKey($SettingId)) { $script:OptimizeCurrentStates[$SettingId] } else { $null }
+    if ("$Value" -eq "$cur") {
+        if ($script:OptimizePendingChanges.ContainsKey($SettingId)) {
+            $script:OptimizePendingChanges.Remove($SettingId)
+        }
+    } else {
+        $script:OptimizePendingChanges[$SettingId] = $Value
+    }
+    Update-OptimizeSidebarBadges
+    Update-OptimizeActionBar
+}
+
+function Update-OptimizeActionBar {
+    $cnt = $script:OptimizePendingChanges.Count
+    if ($cnt -eq 0) {
+        $OptimizePendingLabel.Text = "No pending changes"
+        $OptimizePendingLabel.Foreground = $script:OptBrushMuted
+        $ApplyOptimizeBtn.Content = "Apply Changes"
+        $ApplyOptimizeBtn.IsEnabled = $false
+        $DiscardOptimizeBtn.IsEnabled = $false
+    } else {
+        $OptimizePendingLabel.Text = "$cnt pending change(s) ready to apply"
+        $OptimizePendingLabel.Foreground = $script:OptBrushWarn
+        $ApplyOptimizeBtn.Content = "Apply Changes ($cnt)"
+        $ApplyOptimizeBtn.IsEnabled = $true
+        $DiscardOptimizeBtn.IsEnabled = $true
+    }
+}
+
+function Update-OptimizeSidebarBadges {
+    $pendingByCat = @{}
+    foreach ($id in $script:OptimizePendingChanges.Keys) {
+        if ($script:OptimizeCatalog.ById.ContainsKey($id)) {
+            $f = $script:OptimizeCatalog.ById[$id].f
+            if (-not $pendingByCat.ContainsKey($f)) { $pendingByCat[$f] = 0 }
+            $pendingByCat[$f]++
+        }
+    }
+    foreach ($cat in $script:OptimizeCatalog.Categories) {
+        if (-not $script:OptimizeSidebarButtons.ContainsKey($cat.Id)) { continue }
+        $btn = $script:OptimizeSidebarButtons[$cat.Id]
+        $availCount = (@($script:OptimizeCatalog.ByFeature[$cat.Id] | Where-Object { Test-OptimizeSettingAvailable -Setting $_ -Build $script:OptimizeBuildNum })).Count
+        $pCnt = if ($pendingByCat.ContainsKey($cat.Id)) { $pendingByCat[$cat.Id] } else { 0 }
+        $btn.Content = if ($pCnt -gt 0) { "$($cat.Title)  ($availCount)  [+$pCnt]" } else { "$($cat.Title)  ($availCount)" }
+        if ($cat.Id -eq $script:OptimizeSelectedCat -and [string]::IsNullOrWhiteSpace($OptimizeSearchBox.Text)) {
+            $btn.Background = $script:OptBrushSideSel
+            $btn.FontWeight = 'Bold'
+        } else {
+            $btn.Background = [System.Windows.Media.Brushes]::Transparent
+            $btn.FontWeight = if ($pCnt -gt 0) { 'SemiBold' } else { 'Normal' }
+        }
+        $btn.Foreground = if ($pCnt -gt 0) { $script:OptBrushWarn } else { $script:OptBrushFg }
+    }
+}
+
+function Build-OptimizeSidebar {
+    $OptimizeSidebarPanel.Children.Clear()
+    $script:OptimizeSidebarButtons = @{}
+    $lastSection = ''
+    foreach ($cat in $script:OptimizeCatalog.Categories) {
+        if ($cat.Section -ne $lastSection) {
+            $lastSection = $cat.Section
+            $hdr = New-Object System.Windows.Controls.TextBlock
+            $hdr.Text = $lastSection
+            $hdr.Foreground = $script:OptBrushAccent
+            $hdr.FontWeight = 'Bold'
+            $hdr.FontSize = 11
+            $hdr.Margin = if ($OptimizeSidebarPanel.Children.Count -eq 0) { New-Object System.Windows.Thickness(6,4,6,4) } else { New-Object System.Windows.Thickness(6,12,6,4) }
+            [void]$OptimizeSidebarPanel.Children.Add($hdr)
+        }
+        $btn = New-Object System.Windows.Controls.Button
+        $btn.Tag = $cat.Id
+        $btn.HorizontalContentAlignment = 'Left'
+        $btn.Padding = New-Object System.Windows.Thickness(8,6,8,6)
+        $btn.Margin = New-Object System.Windows.Thickness(0,1,0,1)
+        $btn.BorderThickness = New-Object System.Windows.Thickness(0)
+        $btn.Background = [System.Windows.Media.Brushes]::Transparent
+        $btn.Foreground = $script:OptBrushFg
+        $btn.ToolTip = $cat.Desc
+        $btn.Add_Click({
+            param($s, $e)
+            $script:OptimizeSelectedCat = [string]$s.Tag
+            if (-not [string]::IsNullOrWhiteSpace($OptimizeSearchBox.Text)) {
+                $script:SuppressOptimizeEvents = $true
+                $OptimizeSearchBox.Text = ''
+                $script:SuppressOptimizeEvents = $false
+            }
+            Update-OptimizeSidebarBadges
+            Render-OptimizeSettingsPanel
+            $OptimizeSettingsScroll.ScrollToTop()
+        })
+        [void]$OptimizeSidebarPanel.Children.Add($btn)
+        $script:OptimizeSidebarButtons[$cat.Id] = $btn
+    }
+    Update-OptimizeSidebarBadges
+}
+
+function Render-OptimizeSettingsPanel {
+    $script:SuppressOptimizeEvents = $true
+    try {
+        $OptimizeSettingsPanel.Children.Clear()
+        $searchText = if ($OptimizeSearchBox.Text) { $OptimizeSearchBox.Text.Trim() } else { '' }
+        $filterTag = 'All'
+        if ($OptimizeFilterCombo.SelectedItem -and $OptimizeFilterCombo.SelectedItem.Tag) {
+            $filterTag = [string]$OptimizeFilterCombo.SelectedItem.Tag
+        }
+
+        $isGlobalSearch = (-not [string]::IsNullOrWhiteSpace($searchText)) -or ($filterTag -eq 'Pending')
+        if ($isGlobalSearch) {
+            $sourceList = $script:OptimizeCatalog.Settings
+            $OptimizeCatTitle.Text = if ($searchText) { "Search Results: `"$searchText`"" } else { "Pending Changes" }
+            $OptimizeCatDesc.Text = "Searching across all 12 Optimize & Customize categories."
+        } else {
+            $catDef = $script:OptimizeCatalog.Categories | Where-Object { $_.Id -eq $script:OptimizeSelectedCat } | Select-Object -First 1
+            $sourceList = @($script:OptimizeCatalog.ByFeature[$script:OptimizeSelectedCat])
+            $OptimizeCatTitle.Text = if ($catDef) { $catDef.Title } else { $script:OptimizeSelectedCat }
+            $OptimizeCatDesc.Text = if ($catDef) { $catDef.Desc } else { '' }
+        }
+
+        $filtered = New-Object System.Collections.ArrayList
+        foreach ($s in $sourceList) {
+            if (-not (Test-OptimizeSettingAvailable -Setting $s -Build $script:OptimizeBuildNum)) { continue }
+            $mat = Resolve-OptimizeSettingMatrix -Setting $s -Build $script:OptimizeBuildNum
+
+            if ($searchText) {
+                $hit = ($s.n -like "*$searchText*") -or ($s.d -like "*$searchText*") -or ($s.g -like "*$searchText*") -or ($s.id -like "*$searchText*")
+                if (-not $hit -and $mat -and $mat.tg) {
+                    foreach ($t in @($mat.tg)) {
+                        if (($t.p -like "*$searchText*") -or ($t.n -like "*$searchText*")) { $hit = $true; break }
+                    }
+                }
+                if (-not $hit) { continue }
+            }
+
+            if ($filterTag -eq 'Pending') {
+                if (-not $script:OptimizePendingChanges.ContainsKey($s.id)) { continue }
+            } elseif ($filterTag -eq 'Recommended') {
+                $hasRec = $mat -and (@($mat.op) | Where-Object { $_.PSObject.Properties['r'] -and $_.r -eq 1 }).Count -gt 0
+                if (-not $hasRec) { continue }
+            } elseif ($filterTag -eq 'DiffDefault') {
+                $defOpt = if ($mat) { @($mat.op) | Where-Object { $_.PSObject.Properties['d'] -and $_.d -eq 1 } | Select-Object -First 1 } else { $null }
+                $curVal = if ($script:OptimizeCurrentStates.ContainsKey($s.id)) { $script:OptimizeCurrentStates[$s.id] } else { $null }
+                if ($null -eq $defOpt -or $null -eq $curVal -or "$curVal" -eq "$($defOpt.l)") { continue }
+            }
+
+            [void]$filtered.Add($s)
+        }
+
+        $OptimizeCatCount.Text = "$($filtered.Count) setting(s)"
+        if ($filtered.Count -eq 0) {
+            $emptyTb = New-Object System.Windows.Controls.TextBlock
+            $emptyTb.Text = "No matching settings found."
+            $emptyTb.Foreground = $script:OptBrushMuted
+            $emptyTb.Margin = New-Object System.Windows.Thickness(4,12,4,4)
+            [void]$OptimizeSettingsPanel.Children.Add($emptyTb)
+            return
+        }
+
+        # Group settings cleanly
+        $grouped = [ordered]@{}
+        foreach ($s in $filtered) {
+            $gKey = if ($isGlobalSearch) { "$($s.f) - $($s.g)" } else { $s.g }
+            if (-not $grouped.Contains($gKey)) { $grouped[$gKey] = New-Object System.Collections.ArrayList }
+            [void]$grouped[$gKey].Add($s)
+        }
+
+        foreach ($gName in $grouped.Keys) {
+            $items = $grouped[$gName]
+            $exp = New-Object System.Windows.Controls.Expander
+            $exp.Header = "$gName ($($items.Count))"
+            $exp.IsExpanded = $true
+            $exp.Margin = New-Object System.Windows.Thickness(0,0,0,10)
+            $exp.BorderBrush = $script:OptBrushBorder
+            $exp.BorderThickness = New-Object System.Windows.Thickness(1)
+            $exp.Padding = New-Object System.Windows.Thickness(8,4,8,8)
+
+            $gStack = New-Object System.Windows.Controls.StackPanel
+            $gStack.Margin = New-Object System.Windows.Thickness(0,6,0,0)
+
+            foreach ($s in $items) {
+                $mat = Resolve-OptimizeSettingMatrix -Setting $s -Build $script:OptimizeBuildNum
+                $isPending = $script:OptimizePendingChanges.ContainsKey($s.id)
+                $curVal = if ($script:OptimizeCurrentStates.ContainsKey($s.id)) { $script:OptimizeCurrentStates[$s.id] } else { $null }
+                $effVal = if ($isPending) { $script:OptimizePendingChanges[$s.id] } else { $curVal }
+                $needsAdmin = ($s.PSObject.Properties['a'] -and $s.a -eq 1)
+                $isLocked = ($needsAdmin -and -not $isActualAdmin)
+
+                $rowBorder = New-Object System.Windows.Controls.Border
+                $rowBorder.Background = if ($isPending) { $script:OptBrushPendingBg } else { $script:OptBrushRowBg }
+                $rowBorder.BorderBrush = if ($isPending) { $script:OptBrushAccent } else { $script:OptBrushBorder }
+                $rowBorder.BorderThickness = if ($isPending) { New-Object System.Windows.Thickness(3,1,1,1) } else { New-Object System.Windows.Thickness(1) }
+                $rowBorder.CornerRadius = New-Object System.Windows.CornerRadius(4)
+                $rowBorder.Padding = New-Object System.Windows.Thickness(10,7,10,7)
+                $rowBorder.Margin = New-Object System.Windows.Thickness(0,0,0,5)
+                $rowBorder.ToolTip = Format-OptimizeSettingTooltip -Setting $s -Matrix $mat
+
+                # Right-click context menu on each setting row
+                $cm = New-Object System.Windows.Controls.ContextMenu
+                $miRevert = New-Object System.Windows.Controls.MenuItem
+                $miRevert.Header = "Revert Pending Change"
+                $miRevert.Tag = $s.id
+                $miRevert.IsEnabled = $isPending
+                $miRevert.Add_Click({
+                    param($sender, $ev)
+                    $sid = [string]$sender.Tag
+                    if ($script:OptimizePendingChanges.ContainsKey($sid)) {
+                        $script:OptimizePendingChanges.Remove($sid)
+                        Update-OptimizeSidebarBadges
+                        Update-OptimizeActionBar
+                        Render-OptimizeSettingsPanel
+                    }
+                })
+                [void]$cm.Items.Add($miRevert)
+
+                if ($mat -and @($mat.tg).Count -gt 0 -and $mat.tg[0].k -eq 'Registry') {
+                    $miCopy = New-Object System.Windows.Controls.MenuItem
+                    $miCopy.Header = "Copy Registry Path"
+                    $miCopy.Tag = "$($mat.tg[0].p)"
+                    $miCopy.Add_Click({
+                        param($sender, $ev)
+                        try { [System.Windows.Clipboard]::SetText([string]$sender.Tag) } catch {}
+                    })
+                    [void]$cm.Items.Add($miCopy)
+                }
+                $rowBorder.ContextMenu = $cm
+
+                $grid = New-Object System.Windows.Controls.Grid
+                $c0 = New-Object System.Windows.Controls.ColumnDefinition; $c0.Width = New-Object System.Windows.GridLength(1, [System.Windows.GridUnitType]::Star)
+                $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = [System.Windows.GridLength]::Auto
+                [void]$grid.ColumnDefinitions.Add($c0)
+                [void]$grid.ColumnDefinitions.Add($c1)
+
+                # Left info stack
+                $infoStack = New-Object System.Windows.Controls.StackPanel
+                $infoStack.Margin = New-Object System.Windows.Thickness(0,0,12,0)
+                $titleRow = New-Object System.Windows.Controls.WrapPanel
+                $tName = New-Object System.Windows.Controls.TextBlock
+                $tName.Text = $s.n
+                $tName.FontWeight = 'SemiBold'
+                $tName.Foreground = if ($isLocked) { $script:OptBrushDim } else { $script:OptBrushFg }
+                $tName.TextWrapping = 'Wrap'
+                [void]$titleRow.Children.Add($tName)
+
+                if ($isPending) {
+                    $bPend = New-Object System.Windows.Controls.TextBlock
+                    $bPend.Text = "  [Pending]"
+                    $bPend.Foreground = $script:OptBrushWarn
+                    $bPend.FontSize = 11
+                    $bPend.FontWeight = 'Bold'
+                    $bPend.VerticalAlignment = 'Center'
+                    [void]$titleRow.Children.Add($bPend)
+                }
+                if ($isLocked) {
+                    $bAdm = New-Object System.Windows.Controls.TextBlock
+                    $bAdm.Text = "  [Admin Required]"
+                    $bAdm.Foreground = $script:OptBrushAdmin
+                    $bAdm.FontSize = 11
+                    $bAdm.VerticalAlignment = 'Center'
+                    [void]$titleRow.Children.Add($bAdm)
+                }
+                if ($s.PSObject.Properties['w'] -and @($s.w).Count -gt 0) {
+                    $bWarn = New-Object System.Windows.Controls.TextBlock
+                    $bWarn.Text = "  [!]"
+                    $bWarn.Foreground = $script:OptBrushWarn
+                    $bWarn.FontSize = 11
+                    $bWarn.FontWeight = 'Bold'
+                    $bWarn.VerticalAlignment = 'Center'
+                    [void]$titleRow.Children.Add($bWarn)
+                }
+                [void]$infoStack.Children.Add($titleRow)
+
+                if ($s.d) {
+                    $tDesc = New-Object System.Windows.Controls.TextBlock
+                    $tDesc.Text = $s.d
+                    $tDesc.Foreground = $script:OptBrushMuted
+                    $tDesc.FontSize = 11
+                    $tDesc.TextWrapping = 'Wrap'
+                    $tDesc.Margin = New-Object System.Windows.Thickness(0,2,0,0)
+                    [void]$infoStack.Children.Add($tDesc)
+                }
+                [System.Windows.Controls.Grid]::SetColumn($infoStack, 0)
+                [void]$grid.Children.Add($infoStack)
+
+                # Right control
+                $ctrlHost = New-Object System.Windows.Controls.StackPanel
+                $ctrlHost.Orientation = 'Horizontal'
+                $ctrlHost.VerticalAlignment = 'Center'
+                [System.Windows.Controls.Grid]::SetColumn($ctrlHost, 1)
+
+                switch ($s.c) {
+                    'Toggle' {
+                        $chk = New-Object System.Windows.Controls.CheckBox
+                        $chk.Tag = @{ Id = $s.id; Border = $rowBorder }
+                        $chk.IsEnabled = (-not $isLocked)
+                        $chk.VerticalAlignment = 'Center'
+                        $chk.Content = if ($effVal -eq 'On') { 'On' } elseif ($effVal -eq 'Off') { 'Off' } else { 'Custom' }
+                        $chk.Foreground = if ($effVal -eq 'On') { $script:OptBrushRec } else { $script:OptBrushMuted }
+                        if ($effVal -eq 'On') { $chk.IsChecked = $true }
+                        elseif ($effVal -eq 'Off') { $chk.IsChecked = $false }
+                        else { $chk.IsThreeState = $true; $chk.IsChecked = $null }
+                        $chk.Add_Click({
+                            param($sender, $ev)
+                            if ($script:SuppressOptimizeEvents) { return }
+                            $sender.IsThreeState = $false
+                            $newLabel = if ($sender.IsChecked -eq $true) { 'On' } else { 'Off' }
+                            $sender.Content = $newLabel
+                            $sender.Foreground = if ($newLabel -eq 'On') { $script:OptBrushRec } else { $script:OptBrushMuted }
+                            $sid = $sender.Tag.Id
+                            Set-OptimizePendingValue -SettingId $sid -Value $newLabel
+                            $isP = $script:OptimizePendingChanges.ContainsKey($sid)
+                            $sender.Tag.Border.Background = if ($isP) { $script:OptBrushPendingBg } else { $script:OptBrushRowBg }
+                            $sender.Tag.Border.BorderBrush = if ($isP) { $script:OptBrushAccent } else { $script:OptBrushBorder }
+                            $sender.Tag.Border.BorderThickness = if ($isP) { New-Object System.Windows.Thickness(3,1,1,1) } else { New-Object System.Windows.Thickness(1) }
+                        })
+                        [void]$ctrlHost.Children.Add($chk)
+                    }
+                    { $_ -in @('Selection', 'KeyedSelection') } {
+                        if ($s.id -in @('theme-wallpaper-picture', 'theme-wallpaper-color')) {
+                            $tb = New-Object System.Windows.Controls.TextBox
+                            $tb.Width = 175
+                            $tb.Padding = New-Object System.Windows.Thickness(4,3,4,3)
+                            $tb.Text = if ($null -ne $effVal) { "$effVal" } else { '' }
+                            $tb.IsEnabled = (-not $isLocked)
+                            $tb.Tag = @{ Id = $s.id; Border = $rowBorder }
+                            $tb.Add_TextChanged({
+                                param($sender, $ev)
+                                if ($script:SuppressOptimizeEvents) { return }
+                                $sid = $sender.Tag.Id
+                                Set-OptimizePendingValue -SettingId $sid -Value $sender.Text
+                            })
+                            [void]$ctrlHost.Children.Add($tb)
+                            if ($s.id -eq 'theme-wallpaper-picture') {
+                                $bBtn = New-Object System.Windows.Controls.Button
+                                $bBtn.Content = '...'
+                                $bBtn.Padding = New-Object System.Windows.Thickness(8,3,8,3)
+                                $bBtn.Margin = New-Object System.Windows.Thickness(4,0,0,0)
+                                $bBtn.Tag = $tb
+                                $bBtn.Add_Click({
+                                    param($sender, $ev)
+                                    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+                                    $dlg.Filter = "Images|*.jpg;*.jpeg;*.png;*.bmp;*.webp|All Files|*.*"
+                                    if ($dlg.ShowDialog() -eq $true) { $sender.Tag.Text = $dlg.FileName }
+                                })
+                                [void]$ctrlHost.Children.Add($bBtn)
+                            }
+                        } else {
+                            $cb = New-Object System.Windows.Controls.ComboBox
+                            $cb.Width = 225
+                            $cb.IsEnabled = (-not $isLocked)
+                            $cb.Tag = @{ Id = $s.id; Border = $rowBorder }
+
+                            $opts = if ($mat) { @($mat.op) } else { @() }
+                            if ($opts.Count -gt 0) {
+                                foreach ($o in $opts) {
+                                    $cbi = New-Object System.Windows.Controls.ComboBoxItem
+                                    $disp = [string]$o.l
+                                    if ($o.PSObject.Properties['r'] -and $o.r -eq 1) { $disp += "  [Rec]" }
+                                    elseif ($o.PSObject.Properties['d'] -and $o.d -eq 1) { $disp += "  [Default]" }
+                                    $cbi.Content = $disp
+                                    $cbi.Tag = [string]$o.l
+                                    [void]$cb.Items.Add($cbi)
+                                    if ("$effVal" -eq "$($o.l)") { $cb.SelectedItem = $cbi }
+                                }
+                            } else {
+                                $dynOpts = Get-OptimizeDynamicOptions -SettingId $s.id
+                                foreach ($do in $dynOpts) {
+                                    $cbi = New-Object System.Windows.Controls.ComboBoxItem
+                                    $cbi.Content = $do.Label
+                                    $cbi.Tag = $do.Value
+                                    [void]$cb.Items.Add($cbi)
+                                    if ("$effVal" -eq "$($do.Value)") { $cb.SelectedItem = $cbi }
+                                }
+                            }
+
+                            $cb.Add_SelectionChanged({
+                                param($sender, $ev)
+                                if ($script:SuppressOptimizeEvents) { return }
+                                if ($null -eq $sender.SelectedItem) { return }
+                                $sid = $sender.Tag.Id
+                                $val = [string]$sender.SelectedItem.Tag
+                                Set-OptimizePendingValue -SettingId $sid -Value $val
+                                $isP = $script:OptimizePendingChanges.ContainsKey($sid)
+                                $sender.Tag.Border.Background = if ($isP) { $script:OptBrushPendingBg } else { $script:OptBrushRowBg }
+                                $sender.Tag.Border.BorderBrush = if ($isP) { $script:OptBrushAccent } else { $script:OptBrushBorder }
+                                $sender.Tag.Border.BorderThickness = if ($isP) { New-Object System.Windows.Thickness(3,1,1,1) } else { New-Object System.Windows.Thickness(1) }
+                            })
+                            [void]$ctrlHost.Children.Add($cb)
+                        }
+                    }
+                    'Slider' {
+                        $unit = if ($mat -and @($mat.tg).Count -gt 0 -and $mat.tg[0].PSObject.Properties['u']) { [string]$mat.tg[0].u } else { '' }
+                        $maxVal = if ($unit -eq '%') { 100 } elseif ($unit -eq 'Minutes') { 180 } elseif ($unit -eq 'Milliseconds') { 5000 } else { 100 }
+                        $curNum = 0
+                        if ($null -ne $effVal) { try { $curNum = [int]$effVal } catch {} }
+                        if ($curNum -gt $maxVal) { $maxVal = $curNum }
+
+                        $valTb = New-Object System.Windows.Controls.TextBlock
+                        $valTb.Width = 65
+                        $valTb.TextAlignment = 'Right'
+                        $valTb.VerticalAlignment = 'Center'
+                        $valTb.Foreground = $script:OptBrushFg
+                        $valTb.Margin = New-Object System.Windows.Thickness(0,0,8,0)
+                        $valTb.Text = if ($null -ne $effVal) { "$curNum $unit".Trim() } else { "N/A" }
+
+                        $sl = New-Object System.Windows.Controls.Slider
+                        $sl.Width = 140
+                        $sl.Minimum = 0
+                        $sl.Maximum = $maxVal
+                        $sl.IsSnapToTickEnabled = $true
+                        $sl.TickFrequency = if ($unit -eq 'Milliseconds') { 10 } else { 1 }
+                        $sl.Value = $curNum
+                        $sl.IsEnabled = (-not $isLocked)
+                        $sl.VerticalAlignment = 'Center'
+                        $sl.Tag = @{ Id = $s.id; Border = $rowBorder; Label = $valTb; Unit = $unit }
+                        $sl.Add_ValueChanged({
+                            param($sender, $ev)
+                            if ($script:SuppressOptimizeEvents) { return }
+                            $vInt = [int][Math]::Round($sender.Value)
+                            $sender.Tag.Label.Text = "$vInt $($sender.Tag.Unit)".Trim()
+                            $sid = $sender.Tag.Id
+                            Set-OptimizePendingValue -SettingId $sid -Value $vInt
+                            $isP = $script:OptimizePendingChanges.ContainsKey($sid)
+                            $sender.Tag.Border.Background = if ($isP) { $script:OptBrushPendingBg } else { $script:OptBrushRowBg }
+                            $sender.Tag.Border.BorderBrush = if ($isP) { $script:OptBrushAccent } else { $script:OptBrushBorder }
+                        })
+                        [void]$ctrlHost.Children.Add($valTb)
+                        [void]$ctrlHost.Children.Add($sl)
+                    }
+                    'TextBox' {
+                        $tb = New-Object System.Windows.Controls.TextBox
+                        $tb.Width = 175
+                        $tb.Padding = New-Object System.Windows.Thickness(4,3,4,3)
+                        $tb.Text = if ($null -ne $effVal) { "$effVal" } else { '' }
+                        $tb.IsEnabled = (-not $isLocked)
+                        $tb.Tag = @{ Id = $s.id; Border = $rowBorder }
+                        $tb.Add_TextChanged({
+                            param($sender, $ev)
+                            if ($script:SuppressOptimizeEvents) { return }
+                            Set-OptimizePendingValue -SettingId $sender.Tag.Id -Value $sender.Text
+                        })
+                        $bBtn = New-Object System.Windows.Controls.Button
+                        $bBtn.Content = '...'
+                        $bBtn.Padding = New-Object System.Windows.Thickness(8,3,8,3)
+                        $bBtn.Margin = New-Object System.Windows.Thickness(4,0,0,0)
+                        $bBtn.Tag = $tb
+                        $bBtn.Add_Click({
+                            param($sender, $ev)
+                            Add-Type -AssemblyName System.Windows.Forms
+                            $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
+                            if ($fbd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $sender.Tag.Text = $fbd.SelectedPath }
+                        })
+                        [void]$ctrlHost.Children.Add($tb)
+                        [void]$ctrlHost.Children.Add($bBtn)
+                    }
+                    'Action' {
+                        $actBtn = New-Object System.Windows.Controls.Button
+                        $actBtn.Content = if ($isPending) { "Queued" } else { "Stage Action" }
+                        $actBtn.Padding = New-Object System.Windows.Thickness(12,4,12,4)
+                        $actBtn.IsEnabled = (-not $isLocked)
+                        $actBtn.Tag = @{ Id = $s.id; Border = $rowBorder }
+                        $actBtn.Add_Click({
+                            param($sender, $ev)
+                            $sid = $sender.Tag.Id
+                            if ($script:OptimizePendingChanges.ContainsKey($sid)) {
+                                $script:OptimizePendingChanges.Remove($sid)
+                                $sender.Content = "Stage Action"
+                            } else {
+                                $script:OptimizePendingChanges[$sid] = 'Run'
+                                $sender.Content = "Queued"
+                            }
+                            Update-OptimizeSidebarBadges
+                            Update-OptimizeActionBar
+                            $isP = $script:OptimizePendingChanges.ContainsKey($sid)
+                            $sender.Tag.Border.Background = if ($isP) { $script:OptBrushPendingBg } else { $script:OptBrushRowBg }
+                            $sender.Tag.Border.BorderBrush = if ($isP) { $script:OptBrushAccent } else { $script:OptBrushBorder }
+                        })
+                        [void]$ctrlHost.Children.Add($actBtn)
+                    }
+                }
+
+                [void]$grid.Children.Add($ctrlHost)
+                $rowBorder.Child = $grid
+                [void]$gStack.Children.Add($rowBorder)
+            }
+
+            $exp.Content = $gStack
+            [void]$OptimizeSettingsPanel.Children.Add($exp)
+        }
+    } finally {
+        $script:SuppressOptimizeEvents = $false
+    }
+}
+
+# Search & Filter Events
+$OptimizeSearchBox.Add_TextChanged({
+    if ($script:SuppressOptimizeEvents) { return }
+    Update-OptimizeSidebarBadges
+    Render-OptimizeSettingsPanel
+})
+$OptimizeSearchClearBtn.Add_Click({
+    $OptimizeSearchBox.Text = ''
+})
+$OptimizeFilterCombo.Add_SelectionChanged({
+    if ($script:SuppressOptimizeEvents) { return }
+    Render-OptimizeSettingsPanel
+})
+
+# Presets: Winhance Recommended (Category) & Windows Defaults (Category)
+$BtnOptWinhanceRec.Add_Click({
+    $catItems = @($script:OptimizeCatalog.ByFeature[$script:OptimizeSelectedCat])
+    $staged = 0
+    foreach ($s in $catItems) {
+        if (-not (Test-OptimizeSettingAvailable -Setting $s -Build $script:OptimizeBuildNum)) { continue }
+        if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+        $mat = Resolve-OptimizeSettingMatrix -Setting $s -Build $script:OptimizeBuildNum
+        if ($null -eq $mat) { continue }
+        $recOpt = @($mat.op) | Where-Object { $_.PSObject.Properties['r'] -and $_.r -eq 1 } | Select-Object -First 1
+        if ($null -ne $recOpt) {
+            Set-OptimizePendingValue -SettingId $s.id -Value ([string]$recOpt.l)
+            $staged++
+        }
+    }
+    Render-OptimizeSettingsPanel
+    $StatusText.Text = "Staged Winhance Recommended values for $($script:OptimizeSelectedCat) ($staged setting(s) evaluated). Click 'Apply Changes' to save."
+})
+
+$BtnOptResetCat.Add_Click({
+    $catItems = @($script:OptimizeCatalog.ByFeature[$script:OptimizeSelectedCat])
+    $staged = 0
+    foreach ($s in $catItems) {
+        if (-not (Test-OptimizeSettingAvailable -Setting $s -Build $script:OptimizeBuildNum)) { continue }
+        if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+        $mat = Resolve-OptimizeSettingMatrix -Setting $s -Build $script:OptimizeBuildNum
+        if ($null -eq $mat) { continue }
+        $defOpt = @($mat.op) | Where-Object { $_.PSObject.Properties['d'] -and $_.d -eq 1 } | Select-Object -First 1
+        if ($null -ne $defOpt) {
+            Set-OptimizePendingValue -SettingId $s.id -Value ([string]$defOpt.l)
+            $staged++
+        }
+    }
+    Render-OptimizeSettingsPanel
+    $StatusText.Text = "Staged Windows Default values for $($script:OptimizeSelectedCat) ($staged setting(s) evaluated). Click 'Apply Changes' to save."
+})
+
+# Presets: Privacy Templates (Minimal / Standard / Maximal)
 $BtnPrivacyMinimal.Add_Click({
-    $MinimalChecks = @(
-        $ChkTelemetry, $ChkTailoredExp, $ChkStartAds, $ChkLockScreenAds, $ChkExplorerAds, $ChkWelcomeExp, 
-        $ChkAdId, $ChkConsumer, $ChkCEIP, $ChkEdgeTelemetry, $ChkEdgeSearchAds
-    )
-    foreach ($chk in $AllPrivacyChecks) { $chk.IsChecked = $false }
-    foreach ($chk in $MinimalChecks) { $chk.IsChecked = $true }
-    $StatusText.Text = "Minimal privacy template selected. Click 'Apply Optimizations' to save."
+    $tpl = Get-OptimizePrivacyTemplateIds -Template 'Minimal'
+    foreach ($k in $tpl.Keys) {
+        if ($script:OptimizeCatalog.ById.ContainsKey($k)) {
+            $s = $script:OptimizeCatalog.ById[$k]
+            if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+            Set-OptimizePendingValue -SettingId $k -Value $tpl[$k]
+        }
+    }
+    $script:OptimizeSelectedCat = 'Privacy'
+    Update-OptimizeSidebarBadges
+    Render-OptimizeSettingsPanel
+    $StatusText.Text = "Minimal privacy template staged. Click 'Apply Changes' to save."
 })
 
 $BtnPrivacyStandard.Add_Click({
-    $StandardChecks = @(
-        $ChkTelemetry, $ChkTailoredExp, $ChkStartAds, $ChkLockScreenAds, $ChkExplorerAds, $ChkWelcomeExp, 
-        $ChkAdId, $ChkConsumer, $ChkCEIP, $ChkEdgeTelemetry, $ChkEdgeSearchAds,
-        $ChkLocation, $ChkActivity, $ChkAppLaunch, $ChkLanguage, $ChkSpeech, $ChkWER, $ChkFeedback, 
-        $ChkBingSearch, $ChkWidgets, $ChkWifiSense, $ChkP2PUpdate, $ChkCortana, $ChkHandwriting
-    )
-    foreach ($chk in $AllPrivacyChecks) { $chk.IsChecked = $false }
-    foreach ($chk in $StandardChecks) { $chk.IsChecked = $true }
-    $StatusText.Text = "Standard privacy template selected. Click 'Apply Optimizations' to save."
+    $tpl = Get-OptimizePrivacyTemplateIds -Template 'Standard'
+    foreach ($k in $tpl.Keys) {
+        if ($script:OptimizeCatalog.ById.ContainsKey($k)) {
+            $s = $script:OptimizeCatalog.ById[$k]
+            if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+            Set-OptimizePendingValue -SettingId $k -Value $tpl[$k]
+        }
+    }
+    $script:OptimizeSelectedCat = 'Privacy'
+    Update-OptimizeSidebarBadges
+    Render-OptimizeSettingsPanel
+    $StatusText.Text = "Standard privacy template staged. Click 'Apply Changes' to save."
 })
 
 $BtnPrivacyMaximal.Add_Click({
-    $warnMsg = "The Maximal privacy template will also select security and hardware-impacting options:`n`n" +
+    $warnMsg = "The Maximal privacy template will also stage security and hardware-impacting options:`n`n" +
                "- Disable SmartScreen Filter (reduces phishing/malware protection)`n" +
                "- Disable Windows Defender Telemetry (MAPS/Spynet)`n" +
                "- Prevent BitLocker Auto-Encryption`n" +
                "- Deny apps access to Camera and Microphone`n`n" +
-               "Select all Maximal privacy options?"
+               "Stage all Maximal privacy options?"
     $res = [System.Windows.MessageBox]::Show($warnMsg, "Confirm Maximal Privacy Template", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
     if ($res -eq 'Yes') {
-        foreach ($chk in $AllPrivacyChecks) { $chk.IsChecked = $true }
-        $StatusText.Text = "Maximal privacy template selected. Click 'Apply Optimizations' to save."
+        $tpl = Get-OptimizePrivacyTemplateIds -Template 'Maximal'
+        foreach ($k in $tpl.Keys) {
+            if ($script:OptimizeCatalog.ById.ContainsKey($k)) {
+                $s = $script:OptimizeCatalog.ById[$k]
+                if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+                Set-OptimizePendingValue -SettingId $k -Value $tpl[$k]
+            }
+        }
+        $script:OptimizeSelectedCat = 'Privacy'
+        Update-OptimizeSidebarBadges
+        Render-OptimizeSettingsPanel
+        $StatusText.Text = "Maximal privacy template staged. Click 'Apply Changes' to save."
     }
 })
+
+# Export / Import Config JSON
+$BtnOptExport.Add_Click({
+    $dlg = New-Object Microsoft.Win32.SaveFileDialog
+    $dlg.Filter = "JSON Config (*.json)|*.json"
+    $dlg.FileName = "WinToolsUI-Optimize-Config.json"
+    if ($dlg.ShowDialog() -eq $true) {
+        $exportMap = [ordered]@{}
+        foreach ($s in $script:OptimizeCatalog.Settings) {
+            if ($script:OptimizePendingChanges.ContainsKey($s.id)) {
+                $exportMap[$s.id] = $script:OptimizePendingChanges[$s.id]
+            } elseif ($script:OptimizeCurrentStates.ContainsKey($s.id) -and $null -ne $script:OptimizeCurrentStates[$s.id]) {
+                $exportMap[$s.id] = $script:OptimizeCurrentStates[$s.id]
+            }
+        }
+        $doc = [ordered]@{
+            app = 'WinToolsUI'
+            catalogVersion = $script:OptimizeCatalog.Version
+            exportedAt = (Get-Date).ToString('o')
+            settings = $exportMap
+        }
+        [System.IO.File]::WriteAllText($dlg.FileName, ($doc | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+        $StatusText.Text = "Exported $($exportMap.Count) Optimize & Customize setting(s) to $($dlg.FileName)."
+    }
+})
+
+$BtnOptImport.Add_Click({
+    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+    $dlg.Filter = "JSON Config (*.json)|*.json"
+    if ($dlg.ShowDialog() -eq $true) {
+        try {
+            $doc = Get-Content -LiteralPath $dlg.FileName -Raw -Encoding UTF8 | ConvertFrom-Json
+            $settingsObj = if ($doc.PSObject.Properties['settings']) { $doc.settings } else { $doc }
+            $imported = 0
+            foreach ($prop in $settingsObj.PSObject.Properties) {
+                if ($script:OptimizeCatalog.ById.ContainsKey($prop.Name)) {
+                    $s = $script:OptimizeCatalog.ById[$prop.Name]
+                    if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+                    Set-OptimizePendingValue -SettingId $prop.Name -Value $prop.Value
+                    $imported++
+                }
+            }
+            Render-OptimizeSettingsPanel
+            $StatusText.Text = "Imported $imported setting(s) from $($dlg.FileName). Review pending changes and click 'Apply Changes'."
+        } catch {
+            [System.Windows.MessageBox]::Show("Failed to import config JSON:`n$($_.Exception.Message)", "Import Error", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error) | Out-Null
+        }
+    }
+})
+
+# Restart Explorer
+$BtnOptRestartExplorer.Add_Click({
+    try {
+        Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 400
+        if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {
+            Start-Process explorer.exe
+        }
+        $StatusText.Text = "Windows Explorer restarted."
+    } catch {
+        $StatusText.Text = "Failed to restart Explorer: $($_.Exception.Message)"
+    }
+})
+
+# Build sidebar immediately
+Build-OptimizeSidebar
+Render-OptimizeSettingsPanel
 
 # --- Apply Admin Status to UI ---
 if ($isActualAdmin) {
@@ -4891,10 +6628,9 @@ if ($isActualAdmin) {
     $ChkHibernate.IsEnabled = $false
     $ChkFastStartup.IsEnabled = $false
     
-    # Disable Optimize (Privacy/Performance) if not admin
-    $PrivacyAdminWarning.Visibility = 'Visible'
-    $PerfAdminWarning.Visibility = 'Visible'
-    $ApplyOptimizeBtn.IsEnabled = $false
+    # Standard user: HKCU customizations remain enabled; HKLM/System settings are locked individually
+    $OptimizeAdminWarning.Visibility = 'Visible'
+    Render-OptimizeSettingsPanel
 }
 
 # Reflect the current Hibernate / Fast Startup state (also sets the hypervisor warning)
@@ -5059,7 +6795,24 @@ function New-WorkerRunspacePool {
         'ConvertFrom-ChocoOutput',
         'ConvertFrom-ChocoOutdated',
         'Split-CommandLine',
+        'Get-OptimizeCategoryDefinitions',
+        'Get-WindowsBuildNumber',
+        'Get-OptimizeCatalogRawB64',
+        'Get-OptimizeCatalog',
         'Get-OptimizeRegistryMap',
+        'Test-OptimizeSettingAvailable',
+        'Resolve-OptimizeSettingMatrix',
+        'ConvertTo-PSRegistryPath',
+        'Parse-OptimizeCellSpec',
+        'ConvertFrom-OptimizeHexBytes',
+        'Compare-OptimizeRegistryValue',
+        'Get-ActivePowerSettingsCache',
+        'Get-ScheduledTasksStateCache',
+        'Get-OptimizeSettingState',
+        'Get-OptimizeDiffPlan',
+        'Send-ShellSettingChange',
+        'Invoke-OptimizeSettingApply',
+        'Get-OptimizePrivacyTemplateIds',
         'Get-JobConflictGroup',
         'Test-CanStartJob',
         'Get-WinBackupDefaultConfig',
@@ -5971,59 +7724,86 @@ $bgJobBlock = {
                 }
                 $Hash.Result = "Success"
             }
+            'ScanOptimizeStates' {
+                $cat = Get-OptimizeCatalog
+                $build = Get-WindowsBuildNumber
+                $powerCache = Get-ActivePowerSettingsCache
+                $taskCache = Get-ScheduledTasksStateCache
+                $states = @{}
+                foreach ($s in $cat.Settings) {
+                    if (-not (Test-OptimizeSettingAvailable -Setting $s -Build $build)) { continue }
+                    $states[$s.id] = Get-OptimizeSettingState -Setting $s -Build $build -PowerCache $powerCache -TaskCache $taskCache
+                }
+                $Hash.Result = [PSCustomObject]@{
+                    States     = $states
+                    PowerCache = $powerCache
+                    Build      = $build
+                }
+            }
+
             'ApplyOptimizations' {
                 if ($CreateRestore) {
                     $Hash.LogQueue.Enqueue(">>> Creating System Restore Point before applying optimizations...")
                     New-BypassRestorePoint -Desc "WinToolsUI Optimizations" | Out-Null
                 }
 
-                function Set-PrivacyRegKey($Path, $Name, $Value, $Type = "DWord") {
-                    if (-not (Test-Path $Path)) { New-Item -Path $Path -Force -ErrorAction SilentlyContinue | Out-Null }
-                    Set-ItemProperty -Path $Path -Name $Name -Value $Value -Type $Type -ErrorAction SilentlyContinue
+                $payload = $Query
+                $pending = $payload.Pending
+                $current = $payload.Current
+                $isAdminWorker = [bool]$payload.IsAdmin
+                $build = Get-WindowsBuildNumber
+
+                $plan = Get-OptimizeDiffPlan -CurrentStates $current -PendingChanges $pending -Build $build
+                if ($plan.Count -eq 0) {
+                    $Hash.LogQueue.Enqueue("[i] No modified optimization settings to apply.")
+                    $Hash.Result = [PSCustomObject]@{ Applied = 0; Skipped = 0; Failed = 0; NeedsExplorerRestart = $false }
+                    break
                 }
 
-                $cfg = $Query
-                $optMap = Get-OptimizeRegistryMap
-                $Hash.LogQueue.Enqueue(">>> Applying Customizations, Privacy, and Performance settings...")
+                $Hash.LogQueue.Enqueue(">>> Applying $($plan.Count) modified Optimize & Customize setting(s)...")
+                $appliedCount = 0
+                $skippedCount = 0
+                $failedCount = 0
+                $needsExplorer = $false
+                $needsBroadcast = $false
 
-                $lastCat = ""
-                foreach ($item in $optMap) {
-                    if ($item.Category -ne $lastCat) {
-                        $lastCat = $item.Category
-                        $Hash.LogQueue.Enqueue(">>> Applying $lastCat settings...")
-                    }
-                    $enabled = [bool]$cfg[$item.Key]
-                    if ($enabled) {
-                        $Hash.LogQueue.Enqueue("    -> $($item.Label)")
-                    }
-
-                    if ($item.Mode -eq 'ClassicMenuKey') {
-                        $inproc = Join-Path $item.KeyPath "InprocServer32"
-                        if ($enabled) {
-                            if (-not (Test-Path $inproc)) { New-Item -Path $inproc -Force -ErrorAction SilentlyContinue | Out-Null }
-                            Set-ItemProperty -Path $inproc -Name "(default)" -Value "" -ErrorAction SilentlyContinue
-                        } else {
-                            if (Test-Path $item.KeyPath) { Remove-Item -Path $item.KeyPath -Recurse -Force -ErrorAction SilentlyContinue }
-                        }
-                        continue
-                    }
-
-                    foreach ($entry in $item.Entries) {
-                        if ($enabled) {
-                            Set-PrivacyRegKey -Path $entry.Path -Name $entry.Name -Value $entry.On -Type $entry.Type
-                        } else {
-                            if ($null -eq $entry.Off) {
-                                try { Remove-ItemProperty -Path $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue } catch {}
-                            } else {
-                                Set-PrivacyRegKey -Path $entry.Path -Name $entry.Name -Value $entry.Off -Type $entry.Type
-                            }
-                        }
+                foreach ($step in $plan) {
+                    $Hash.LogQueue.Enqueue("    -> [$($step.Setting.f)] $($step.Setting.n) => '$($step.NewValue)'")
+                    $r = Invoke-OptimizeSettingApply -Setting $step.Setting -Matrix $step.Matrix -TargetValue $step.NewValue -IsAdmin $isAdminWorker
+                    if ($r.Success) {
+                        $appliedCount++
+                        if ($r.NeedsExplorerRestart) { $needsExplorer = $true }
+                        if ($r.NeedsShellBroadcast)  { $needsBroadcast = $true }
+                    } elseif ($r.Skipped) {
+                        $skippedCount++
+                        $Hash.LogQueue.Enqueue("       [SKIP] $($r.Error)")
+                    } else {
+                        $failedCount++
+                        $Hash.LogQueue.Enqueue("       [FAIL] $($r.Error)")
                     }
                 }
 
-                $Hash.LogQueue.Enqueue("    -> Note: Taskbar and Explorer changes may require restarting Explorer or logging out to take full effect.")
-                $Hash.LogQueue.Enqueue("[+] Optimization & Customization settings applied successfully.")
-                $Hash.Result = "Success"
+                if ($needsBroadcast) {
+                    Send-ShellSettingChange
+                }
+
+                if ($needsExplorer) {
+                    $Hash.LogQueue.Enqueue("    -> Note: One or more changes require restarting Windows Explorer (use the 'Restart Explorer' button) or signing out to take full effect.")
+                }
+
+                $summary = "Applied: $appliedCount | Skipped: $skippedCount | Failed: $failedCount"
+                if ($failedCount -gt 0) {
+                    $Hash.LogQueue.Enqueue("[!] Optimization apply finished with errors ($summary).")
+                } else {
+                    $Hash.LogQueue.Enqueue("[+] Optimization & Customization settings applied successfully ($summary).")
+                }
+
+                $Hash.Result = [PSCustomObject]@{
+                    Applied              = $appliedCount
+                    Skipped              = $skippedCount
+                    Failed               = $failedCount
+                    NeedsExplorerRestart = $needsExplorer
+                }
             }
 
             'WinBackup_Run' {
@@ -6846,7 +8626,29 @@ $timer.Add_Tick({
                 'UtilSDIO'         { $StatusText.Text = "Snappy Driver Installer opened." }
                 'UtilExportODBC'   { $StatusText.Text = "ODBC Data Sources exported successfully." }
                 'UtilImportODBC'   { $StatusText.Text = "ODBC Data Sources imported successfully." }
-                'ApplyOptimizations' { $StatusText.Text = "Optimization & Customization settings applied successfully." }
+                'ScanOptimizeStates' {
+                    if ($res -and $res.States) {
+                        $script:OptimizeCurrentStates = $res.States
+                        $script:OptimizePowerCache = $res.PowerCache
+                        $script:OptimizeStatesLoaded = $true
+                        Render-OptimizeSettingsPanel
+                        Update-OptimizeSidebarBadges
+                        Update-OptimizeActionBar
+                        $StatusText.Text = "Optimize & Customize states scanned ($($res.States.Count) active settings detected)."
+                    }
+                }
+                'ApplyOptimizations' {
+                    $script:OptimizePendingChanges.Clear()
+                    if ($res -and $res.PSObject.Properties['Applied']) {
+                        $msg = "Applied $($res.Applied) setting(s)"
+                        if ($res.Skipped -gt 0) { $msg += ", skipped $($res.Skipped)" }
+                        if ($res.Failed -gt 0)  { $msg += ", failed $($res.Failed)" }
+                        $StatusText.Text = "$msg. Refreshing states..."
+                    } else {
+                        $StatusText.Text = "Optimization & Customization settings applied. Refreshing states..."
+                    }
+                    Read-OptimizeStates
+                }
                 'WinBackup_Run' {
                     if ($res -and $res.DryRun) {
                         $StatusText.Text = "Backup Dry-Run preview finished (no files written)."
@@ -6898,46 +8700,39 @@ $timer.Add_Tick({
     Update-ActiveTasksUi
 })
 
-# --- Privacy & Customization Check/Read Function (Data-Driven) ---
+# --- Optimize & Customize Async State Scan & Diff Apply ---
 function Read-OptimizeStates {
-    function Test-RegistryState($Path, $Name, $ExpectedValues) {
-        try {
-            $val = (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name
-            foreach ($exp in @($ExpectedValues)) {
-                if ("$val" -eq "$exp") { return $true }
-            }
-            return $false
-        } catch { return $false }
-    }
-
-    foreach ($item in $script:OptimizeRegistryMap) {
-        $chk = $Window.FindName($item.Control)
-        if (-not $chk) { continue }
-        if ($item.Mode -eq 'ClassicMenuKey') {
-            try {
-                $chk.IsChecked = Test-Path (Join-Path $item.KeyPath "InprocServer32")
-            } catch { $chk.IsChecked = $false }
-        } elseif ($item.Entries.Count -gt 0) {
-            $primary = $item.Entries[0]
-            $expected = if ($primary.ContainsKey('ReadValues')) { $primary.ReadValues } else { @($primary.On) }
-            $chk.IsChecked = Test-RegistryState -Path $primary.Path -Name $primary.Name -ExpectedValues $expected
-        }
-    }
+    Start-WingetJob -Action "ScanOptimizeStates" -Query $null -Id "" -StatusMsg "Scanning Optimize & Customize settings..."
 }
+
+$DiscardOptimizeBtn.Add_Click({
+    $script:OptimizePendingChanges.Clear()
+    Update-OptimizeSidebarBadges
+    Update-OptimizeActionBar
+    Render-OptimizeSettingsPanel
+    $StatusText.Text = "Discarded all pending Optimize & Customize changes."
+})
 
 $RefreshOptimizeBtn.Add_Click({
     Read-OptimizeStates
-    $StatusText.Text = "Optimization & Customization settings refreshed from Registry."
 })
 
 $ApplyOptimizeBtn.Add_Click({
-    $cfg = @{}
-    foreach ($item in $script:OptimizeRegistryMap) {
-        $chk = $Window.FindName($item.Control)
-        $cfg[$item.Key] = ($null -ne $chk -and $chk.IsChecked -eq $true)
+    if ($script:OptimizePendingChanges.Count -eq 0) {
+        $StatusText.Text = "No pending Optimize & Customize changes to apply."
+        return
     }
-    $createRestore = $CreateRestorePointOptimizeCheck.IsChecked -eq $true
-    Start-WingetJob -Action "ApplyOptimizations" -Query $cfg -Id "" -StatusMsg "Applying optimization & customization settings... Please wait." -CreateRestore $createRestore
+    $pendingCopy = @{}
+    foreach ($k in $script:OptimizePendingChanges.Keys) { $pendingCopy[$k] = $script:OptimizePendingChanges[$k] }
+    $currentCopy = @{}
+    foreach ($k in $script:OptimizeCurrentStates.Keys) { $currentCopy[$k] = $script:OptimizeCurrentStates[$k] }
+    $payload = [PSCustomObject]@{
+        Pending = $pendingCopy
+        Current = $currentCopy
+        IsAdmin = [bool]$isActualAdmin
+    }
+    $createRestore = ($isActualAdmin -and $CreateRestorePointOptimizeCheck.IsChecked -eq $true)
+    Start-WingetJob -Action "ApplyOptimizations" -Query $payload -Id "" -StatusMsg "Applying $($pendingCopy.Count) Optimize & Customize change(s)..." -CreateRestore $createRestore
 })
 
 # 7. Map Button Clicks
