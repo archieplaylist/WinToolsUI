@@ -573,6 +573,53 @@ function Get-OptimizeRegistryMap {
     )
 }
 
+function Get-JobConflictGroup {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Action
+    )
+
+    switch ($Action) {
+        { $_ -in @('Search', 'Installed', 'ShowDetails', 'WinBackup_Verify') } {
+            return 'None'
+        }
+        { $_ -in @('Install', 'Uninstall', 'Update', 'UtilWingetRepair', 'UtilInstallChoco') } {
+            return 'PackageManager'
+        }
+        { $_ -in @('WinBackup_Run', 'WinBackup_Restore') } {
+            return 'BackupRestore'
+        }
+        default {
+            return 'SystemMaintenance'
+        }
+    }
+}
+
+function Test-CanStartJob {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Action,
+
+        [object[]]$ActiveJobs = @()
+    )
+
+    $group = Get-JobConflictGroup -Action $Action
+    foreach ($job in @($ActiveJobs)) {
+        if ($null -eq $job) { continue }
+        # Prevent duplicate simultaneous Installed refreshes from stacking
+        if ($Action -eq 'Installed' -and $job.Action -eq 'Installed') {
+            return [PSCustomObject]@{ Allowed = $false; Group = 'Installed'; BlockingJob = $job }
+        }
+        if ($group -ne 'None' -and $job.ConflictGroup -eq $group) {
+            return [PSCustomObject]@{ Allowed = $false; Group = $group; BlockingJob = $job }
+        }
+    }
+
+    return [PSCustomObject]@{ Allowed = $true; Group = $group; BlockingJob = $null }
+}
+
 #endregion
 
 #region WinBackup Engine
@@ -669,18 +716,34 @@ function Write-WBLog {
     )
 
     $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    $line = "[$timestamp] [$Level] $Message"
+    $prefix = ''
+    if ($script:WBSyncHash -and $script:WBSyncHash.JobPrefix) {
+        $prefix = "$($script:WBSyncHash.JobPrefix) "
+    }
+    $line = "$prefix[$timestamp] [$Level] $Message"
 
     if ($script:WBSyncHash -and $script:WBSyncHash.LogQueue) {
         $script:WBSyncHash.LogQueue.Enqueue($line)
     }
 
-    if ($script:WBLogFilePath) {
+    $logPath = if ($script:WBSyncHash -and $script:WBSyncHash.WBLogFilePath) { $script:WBSyncHash.WBLogFilePath } else { $script:WBLogFilePath }
+    if ($logPath) {
+        $lockObj = if ($script:WBSyncHash -and $script:WBSyncHash.WBLogLock) { $script:WBSyncHash.WBLogLock } else { $null }
+        $locked = $false
         try {
-            Add-Content -LiteralPath $script:WBLogFilePath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($lockObj) {
+                [System.Threading.Monitor]::Enter($lockObj)
+                $locked = $true
+            }
+            Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
         }
         catch {
             # Ignore logging I/O errors so main operation continues
+        }
+        finally {
+            if ($locked -and $lockObj) {
+                [System.Threading.Monitor]::Exit($lockObj)
+            }
         }
     }
 }
@@ -1350,7 +1413,12 @@ function Invoke-SafeRobocopy {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     [void]$proc.Start()
-    if ($script:WBSyncHash) { $script:WBSyncHash.ActiveChildPid = $proc.Id }
+    if ($script:WBSyncHash) {
+        $script:WBSyncHash.ActiveChildPid = $proc.Id
+        if ($script:WBSyncHash.ActiveChildPids) {
+            [void]$script:WBSyncHash.ActiveChildPids.TryAdd($proc.Id, $true)
+        }
+    }
 
     try {
         while ($null -ne ($line = $proc.StandardOutput.ReadLine())) {
@@ -1385,7 +1453,13 @@ function Invoke-SafeRobocopy {
         $exitCode = $proc.ExitCode
     }
     finally {
-        if ($script:WBSyncHash) { $script:WBSyncHash.ActiveChildPid = $null }
+        if ($script:WBSyncHash) {
+            if ($script:WBSyncHash.ActiveChildPids) {
+                $removed = $false
+                [void]$script:WBSyncHash.ActiveChildPids.TryRemove($proc.Id, [ref]$removed)
+            }
+            $script:WBSyncHash.ActiveChildPid = $null
+        }
         try { $proc.Dispose() } catch {}
     }
 
@@ -3490,6 +3564,7 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
         
         <TabControl Name="MainTabs" Grid.Row="0" Margin="0,0,0,10">
@@ -4363,8 +4438,14 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                 <Border Grid.Row="5" Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="10,8">
                                     <DockPanel>
                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center" DockPanel.Dock="Left">
-                                            <CheckBox Name="ChkBackupEncrypt" Content="Encrypt sensitive data (AES-256)" IsChecked="True" Margin="0,0,18,0" Foreground="{StaticResource TextForeground}" ToolTip="Encrypts Credentials and Wi-Fi profiles with a password using AES-256-CBC + HMAC-SHA256 (compatible with winBackup)."/>
-                                            <CheckBox Name="ChkBackupDryRun" Content="Dry-Run (preview only)" IsChecked="False" Foreground="#4FC3F7" ToolTip="Simulates the backup without writing any files."/>
+                                            <CheckBox Name="ChkBackupEncrypt" Content="Encrypt sensitive data (AES-256)" IsChecked="True" Margin="0,0,14,0" Foreground="{StaticResource TextForeground}" ToolTip="Encrypts Credentials and Wi-Fi profiles with a password using AES-256-CBC + HMAC-SHA256 (compatible with winBackup)."/>
+                                            <CheckBox Name="ChkBackupDryRun" Content="Dry-Run (preview only)" IsChecked="False" Margin="0,0,14,0" Foreground="#4FC3F7" ToolTip="Simulates the backup without writing any files."/>
+                                            <TextBlock Text="Workers:" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="#AAAAAA" FontSize="12"/>
+                                            <ComboBox Name="BackupWorkersCombo" Width="105" SelectedIndex="1" ToolTip="Parallel worker threads for Backup categories. Use 1 for HDDs, 2-3 for SSDs.">
+                                                <ComboBoxItem Content="1 (HDD)" Tag="1"/>
+                                                <ComboBoxItem Content="2 (Default)" Tag="2"/>
+                                                <ComboBoxItem Content="3 (Fast SSD)" Tag="3"/>
+                                            </ComboBox>
                                         </StackPanel>
                                         <Button Name="StartBackupBtn" Content="Start Backup" Padding="20,6" Background="{StaticResource AccentColor}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Right"/>
                                     </DockPanel>
@@ -4445,17 +4526,23 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                 <Border Grid.Row="6" Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,8,0,0">
                                     <DockPanel>
                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center" DockPanel.Dock="Left">
-                                            <TextBlock Text="Conflict Policy:" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{StaticResource TextForeground}"/>
-                                            <ComboBox Name="RestoreConflictPolicyCombo" Width="185" Margin="0,0,16,0" SelectedIndex="0" ToolTip="How to handle files that already exist on this PC.">
+                                            <TextBlock Text="Policy:" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{StaticResource TextForeground}"/>
+                                            <ComboBox Name="RestoreConflictPolicyCombo" Width="170" Margin="0,0,12,0" SelectedIndex="0" ToolTip="How to handle files that already exist on this PC.">
                                                 <ComboBoxItem Content="BackupBeforeOverwrite" ToolTip="Saves conflicting target files to %USERPROFILE%\WinBackup_PreRestore_&lt;timestamp&gt;\ before overwriting."/>
                                                 <ComboBoxItem Content="SkipExisting" ToolTip="Leaves existing files and credentials untouched."/>
                                                 <ComboBoxItem Content="Overwrite" ToolTip="Overwrites conflicting files directly."/>
                                             </ComboBox>
-                                            <CheckBox Name="ChkRestoreDryRun" Content="Dry-Run (preview first)" IsChecked="True" VerticalAlignment="Center" Foreground="#4FC3F7" ToolTip="Previews what would be restored without modifying any files."/>
+                                            <CheckBox Name="ChkRestoreDryRun" Content="Dry-Run" IsChecked="True" VerticalAlignment="Center" Margin="0,0,12,0" Foreground="#4FC3F7" ToolTip="Previews what would be restored without modifying any files."/>
+                                            <TextBlock Text="Workers:" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="#AAAAAA" FontSize="12"/>
+                                            <ComboBox Name="RestoreWorkersCombo" Width="105" SelectedIndex="1" ToolTip="Parallel worker threads for Restore categories. Use 1 for HDDs, 2-3 for SSDs.">
+                                                <ComboBoxItem Content="1 (HDD)" Tag="1"/>
+                                                <ComboBoxItem Content="2 (Default)" Tag="2"/>
+                                                <ComboBoxItem Content="3 (Fast SSD)" Tag="3"/>
+                                            </ComboBox>
                                         </StackPanel>
                                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                                            <Button Name="VerifyBackupBtn" Content="Verify Backup" Padding="14,6" Margin="0,0,8,0" IsEnabled="False" ToolTip="Validates manifest.json, category folders, and encryption password."/>
-                                            <Button Name="StartRestoreBtn" Content="Start Restore" Padding="20,6" Background="{StaticResource AccentColor}" Foreground="White" FontWeight="Bold" IsEnabled="False"/>
+                                            <Button Name="VerifyBackupBtn" Content="Verify Backup" Padding="12,6" Margin="0,0,8,0" IsEnabled="False" ToolTip="Validates manifest.json, category folders, and encryption password."/>
+                                            <Button Name="StartRestoreBtn" Content="Start Restore" Padding="18,6" Background="{StaticResource AccentColor}" Foreground="White" FontWeight="Bold" IsEnabled="False"/>
                                         </StackPanel>
                                     </DockPanel>
                                 </Border>
@@ -4473,7 +4560,15 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
             <TextBox Name="LogTextBox" Height="140" IsReadOnly="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12" Background="#0C0C0C" Foreground="#CCCCCC" BorderBrush="{StaticResource ControlBorder}" TextWrapping="NoWrap" Margin="0,5,0,0"/>
         </Expander>
 
-        <StatusBar Grid.Row="2">
+        <!-- Active Background Tasks Strip (shown when 2+ tasks run concurrently) -->
+        <Border Name="ActiveTasksBorder" Grid.Row="2" Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="8,5" Margin="0,0,0,5" Visibility="Collapsed">
+            <StackPanel>
+                <TextBlock Text="Active Background Tasks" FontSize="11" FontWeight="SemiBold" Foreground="#9CDCFE" Margin="0,0,0,4"/>
+                <StackPanel Name="ActiveTasksPanel"/>
+            </StackPanel>
+        </Border>
+
+        <StatusBar Grid.Row="3">
             <StatusBarItem>
                 <ProgressBar Name="JobProgress" Width="150" Height="15" IsIndeterminate="False" Visibility="Hidden" Margin="0,0,10,0"/>
             </StatusBarItem>
@@ -4840,6 +4935,9 @@ $WindowsAppsMenuUninstall = $Window.FindName("WindowsAppsMenuUninstall")
 $LogExpander = $Window.FindName("LogExpander")
 $LogTextBox = $Window.FindName("LogTextBox")
 
+$ActiveTasksBorder = $Window.FindName("ActiveTasksBorder")
+$ActiveTasksPanel = $Window.FindName("ActiveTasksPanel")
+
 $JobProgress = $Window.FindName("JobProgress")
 $StopJobBtn = $Window.FindName("StopJobBtn")
 $StatusText = $Window.FindName("StatusText")
@@ -4873,6 +4971,7 @@ $BackupExcludeDirsBox = $Window.FindName("BackupExcludeDirsBox")
 $BackupExcludeFilesBox = $Window.FindName("BackupExcludeFilesBox")
 $ChkBackupEncrypt = $Window.FindName("ChkBackupEncrypt")
 $ChkBackupDryRun = $Window.FindName("ChkBackupDryRun")
+$BackupWorkersCombo = $Window.FindName("BackupWorkersCombo")
 $StartBackupBtn = $Window.FindName("StartBackupBtn")
 
 $RestoreAdminWarning = $Window.FindName("RestoreAdminWarning")
@@ -4889,6 +4988,7 @@ $RestoreSelectNoneBtn = $Window.FindName("RestoreSelectNoneBtn")
 $RestoreItemsPanel = $Window.FindName("RestoreItemsPanel")
 $RestoreConflictPolicyCombo = $Window.FindName("RestoreConflictPolicyCombo")
 $ChkRestoreDryRun = $Window.FindName("ChkRestoreDryRun")
+$RestoreWorkersCombo = $Window.FindName("RestoreWorkersCombo")
 $VerifyBackupBtn = $Window.FindName("VerifyBackupBtn")
 $StartRestoreBtn = $Window.FindName("StartRestoreBtn")
 
@@ -4950,7 +5050,8 @@ $syncHash.AppPath = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } el
 $syncHash.IsOnline = $null
 $syncHash.StopPoller = $false
 
-function New-WorkerRunspace {
+function New-WorkerRunspacePool {
+    param([int]$MaxRunspaces = 8)
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     $sharedFunctions = @(
         'Format-WingetLogLine',
@@ -4959,6 +5060,8 @@ function New-WorkerRunspace {
         'ConvertFrom-ChocoOutdated',
         'Split-CommandLine',
         'Get-OptimizeRegistryMap',
+        'Get-JobConflictGroup',
+        'Test-CanStartJob',
         'Get-WinBackupDefaultConfig',
         'Initialize-WBLogFile',
         'Reset-WBLogFile',
@@ -5015,17 +5118,14 @@ function New-WorkerRunspace {
             $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($fnName, $fnItem.Definition)))
         }
     }
-    $rs = [runspacefactory]::CreateRunspace($iss)
-    $rs.Open()
-    $rs.SessionStateProxy.SetVariable("syncHash", $syncHash)
-    return $rs
+    $pool = [runspacefactory]::CreateRunspacePool(1, $MaxRunspaces, $iss, $Host)
+    $pool.Open()
+    return $pool
 }
 
-$script:runspace = New-WorkerRunspace
-$script:psInstance = $null
-$script:asyncResult = $null
-$script:IsJobRunning = $false
-$script:WasJobStopped = $false
+$script:runspacePool = New-WorkerRunspacePool -MaxRunspaces 8
+$script:ActiveJobs = [System.Collections.Generic.List[object]]::new()
+$script:NextJobId = 1
 $script:AllInstalledApps = $null
 
 # 4. Define the Universal Background Job
@@ -5113,144 +5213,182 @@ $bgJobBlock = {
         switch ($Action) {
             'Search' {
                 $combinedResults = @()
-                
-                # 1. Winget Search
-                $sysLocale = (Get-Culture).Name                     
-                $langOnly = (Get-Culture).TwoLetterISOLanguageName   
-                
-                $rawWinget = @()
-                $Hash.LogQueue.Enqueue(">>> Executing: winget search ""$Query""")
-                $wingetArgs = @("search", $Query, "--count", "40", "--accept-source-agreements", "--disable-interactivity")
-                & winget @wingetArgs 2>&1 | ForEach-Object {
-                    $line = $_.ToString()
-                    Write-FilteredLog $line
-                    $rawWinget += $line
+                $sysLocale = (Get-Culture).Name
+                $langOnly = (Get-Culture).TwoLetterISOLanguageName
+                $hasChoco = [bool](Get-Command choco -ErrorAction SilentlyContinue)
+
+                # Launch Chocolatey search in parallel on the RunspacePool while Winget searches
+                $chocoPs = $null
+                $chocoAsync = $null
+                if ($hasChoco -and $Hash.RunspacePool) {
+                    $Hash.LogQueue.Enqueue(">>> Executing (parallel): choco search $Query")
+                    $chocoPs = [PowerShell]::Create().AddScript({
+                        param($q)
+                        $out = [System.Collections.Generic.List[string]]::new()
+                        & choco search $q -r 2>&1 | ForEach-Object { $out.Add($_.ToString()) }
+                        return (ConvertFrom-ChocoOutput $out)
+                    }).AddArgument($Query)
+                    $chocoPs.RunspacePool = $Hash.RunspacePool
+                    $chocoAsync = $chocoPs.BeginInvoke()
                 }
-                
-                $parsedWinget = ConvertFrom-WingetOutput $rawWinget
-                
-                foreach ($item in $parsedWinget) {
-                    $hasLocaleSuffix = $item.Id -match '\.([a-z]{2}-[A-Z]{2}|[a-z]{2})$'
-                    if (-not $hasLocaleSuffix) {
-                        $combinedResults += $item
-                    } elseif ($item.Id -match "\.($sysLocale|$langOnly|en-US|en-GB|en)$") {
-                        $combinedResults += $item
-                    }
-                }
-                
-                # 2. Chocolatey Search (if available)
-                if (Get-Command choco -ErrorAction SilentlyContinue) {
-                    $Hash.LogQueue.Enqueue(">>> Executing: choco search $Query")
-                    $rawChoco = @()
-                    & choco search $Query -r 2>&1 | ForEach-Object {
+
+                try {
+                    # 1. Winget Search
+                    $rawWinget = @()
+                    $Hash.LogQueue.Enqueue(">>> Executing: winget search ""$Query""")
+                    $wingetArgs = @("search", $Query, "--count", "40", "--accept-source-agreements", "--disable-interactivity")
+                    & winget @wingetArgs 2>&1 | ForEach-Object {
                         $line = $_.ToString()
-                        $rawChoco += $line
                         Write-FilteredLog $line
+                        $rawWinget += $line
                     }
-                    
-                    # Parse the raw output and add it to the combined results
-                    $parsedChoco = ConvertFrom-ChocoOutput $rawChoco
-                    $combinedResults += $parsedChoco
+
+                    $parsedWinget = ConvertFrom-WingetOutput $rawWinget
+                    foreach ($item in $parsedWinget) {
+                        $hasLocaleSuffix = $item.Id -match '\.([a-z]{2}-[A-Z]{2}|[a-z]{2})$'
+                        if (-not $hasLocaleSuffix) {
+                            $combinedResults += $item
+                        } elseif ($item.Id -match "\.($sysLocale|$langOnly|en-US|en-GB|en)$") {
+                            $combinedResults += $item
+                        }
+                    }
+
+                    # 2. Collect Chocolatey Search results
+                    if ($chocoPs -and $chocoAsync) {
+                        $parsedChoco = $chocoPs.EndInvoke($chocoAsync)
+                        if ($parsedChoco) { $combinedResults += @($parsedChoco) }
+                    } elseif ($hasChoco) {
+                        $Hash.LogQueue.Enqueue(">>> Executing: choco search $Query")
+                        $rawChoco = @()
+                        & choco search $Query -r 2>&1 | ForEach-Object {
+                            $line = $_.ToString()
+                            $rawChoco += $line
+                            Write-FilteredLog $line
+                        }
+                        $parsedChoco = ConvertFrom-ChocoOutput $rawChoco
+                        $combinedResults += $parsedChoco
+                    }
                 }
-                
+                finally {
+                    if ($chocoPs) { try { $chocoPs.Dispose() } catch {} }
+                }
+
                 $Hash.Result = $combinedResults
             }
             'Installed' {
                 $combinedResults = @()
-                
-                # 1. Fetch Chocolatey Packages (if available)
-                if (Get-Command choco -ErrorAction SilentlyContinue) {
+                $hasChoco = [bool](Get-Command choco -ErrorAction SilentlyContinue)
+
+                # Launch Chocolatey list & outdated in parallel while Winget list (or native scan) runs
+                $chocoListPs = $null; $chocoListAsync = $null
+                $chocoOutPs = $null;  $chocoOutAsync = $null
+                if ($hasChoco -and $Hash.RunspacePool) {
                     $chocoListArgs = Get-ChocoListArgs
-                    $Hash.LogQueue.Enqueue(">>> Executing: choco $($chocoListArgs -join ' ')")
-                    $rawChoco = [System.Collections.Generic.List[string]]::new()
-                    & choco @chocoListArgs 2>&1 | ForEach-Object {
-                        $rawChoco.Add($_.ToString())
-                    }
-                    $parsedChoco = ConvertFrom-ChocoOutput $rawChoco
+                    $Hash.LogQueue.Enqueue(">>> Executing (parallel): choco $($chocoListArgs -join ' ') & choco outdated")
+                    $chocoListPs = [PowerShell]::Create().AddScript({
+                        param($cArgs)
+                        $raw = [System.Collections.Generic.List[string]]::new()
+                        & choco @cArgs 2>&1 | ForEach-Object { $raw.Add($_.ToString()) }
+                        return (ConvertFrom-ChocoOutput $raw)
+                    }).AddArgument($chocoListArgs)
+                    $chocoListPs.RunspacePool = $Hash.RunspacePool
+                    $chocoListAsync = $chocoListPs.BeginInvoke()
 
-                    $Hash.LogQueue.Enqueue(">>> Checking for outdated packages...")
-                    $rawOutdated = [System.Collections.Generic.List[string]]::new()
-                    & choco outdated -r 2>&1 | ForEach-Object {
-                        $rawOutdated.Add($_.ToString())
-                    }
-                    $updates = ConvertFrom-ChocoOutdated $rawOutdated
-
-                    # Merge updates
-                    foreach ($p in $parsedChoco) {
-                        if ($updates.ContainsKey($p.Id)) {
-                            $p.HasUpdate = $true
-                            $p.Extra = $updates[$p.Id]
-                        }
-                    }
-                    $combinedResults += $parsedChoco
+                    $chocoOutPs = [PowerShell]::Create().AddScript({
+                        $raw = [System.Collections.Generic.List[string]]::new()
+                        & choco outdated -r 2>&1 | ForEach-Object { $raw.Add($_.ToString()) }
+                        return (ConvertFrom-ChocoOutdated $raw)
+                    })
+                    $chocoOutPs.RunspacePool = $Hash.RunspacePool
+                    $chocoOutAsync = $chocoOutPs.BeginInvoke()
                 }
 
-                # 2. Fetch Winget Packages (or Fallback to Native)
-                if (Get-Command winget -ErrorAction SilentlyContinue) {
-                    $rawWinget = [System.Collections.Generic.List[string]]::new()
-                    $Hash.LogQueue.Enqueue(">>> Executing: winget list")
-                    $wingetArgs = @("list", "--accept-source-agreements", "--disable-interactivity")
-                    & winget @wingetArgs 2>&1 | ForEach-Object {
-                        $line = $_.ToString()
-                        Write-FilteredLog $line
-                        $rawWinget.Add($line)
-                    }
-                    $parsedWinget = ConvertFrom-WingetOutput $rawWinget
-
-                    foreach ($p in $parsedWinget) {
-                        if ($p.Source -ne 'chocolatey') {
-                            $combinedResults += $p
+                try {
+                    # 1. Fetch Winget Packages (or Fallback to Native)
+                    if (Get-Command winget -ErrorAction SilentlyContinue) {
+                        $rawWinget = [System.Collections.Generic.List[string]]::new()
+                        $Hash.LogQueue.Enqueue(">>> Executing: winget list")
+                        $wingetArgs = @("list", "--accept-source-agreements", "--disable-interactivity")
+                        & winget @wingetArgs 2>&1 | ForEach-Object {
+                            $line = $_.ToString()
+                            Write-FilteredLog $line
+                            $rawWinget.Add($line)
                         }
-                    }
-                } else {
-                    $Hash.LogQueue.Enqueue(">>> Winget not found. Loading installed apps natively via Registry & Appx...")
+                        $parsedWinget = ConvertFrom-WingetOutput $rawWinget
 
-                    $regPaths = @(
-                        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-                        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
-                        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
-                    )
+                        foreach ($p in $parsedWinget) {
+                            if ($p.Source -ne 'chocolatey') {
+                                $combinedResults += $p
+                            }
+                        }
+                    } else {
+                        $Hash.LogQueue.Enqueue(">>> Winget not found. Loading installed apps natively via Registry & Appx...")
 
-                    $nativeApps = [System.Collections.Generic.List[psobject]]::new()
-                    foreach ($path in $regPaths) {
-                        Get-ItemProperty $path -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_.DisplayName) } | ForEach-Object {
-                            $uString = if ($_.QuietUninstallString) { $_.QuietUninstallString } else { $_.UninstallString }
-                            if (-not [string]::IsNullOrWhiteSpace($uString)) {
-                                $nativeApps.Add([PSCustomObject]@{
-                                    Name             = $_.DisplayName
-                                    Id               = $_.PSChildName
-                                    Version          = if ($_.DisplayVersion) { $_.DisplayVersion } else { "Unknown" }
-                                    Extra            = ""
-                                    Source           = "Registry (Native)"
-                                    HasUpdate        = $false
-                                    Manager          = "Native"
-                                    UninstallCommand = $uString
-                                    IsSelected       = $false
-                                })
+                        $regPaths = @(
+                            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+                            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+                            "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
+                        )
+
+                        $nativeApps = [System.Collections.Generic.List[psobject]]::new()
+                        foreach ($path in $regPaths) {
+                            Get-ItemProperty $path -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_.DisplayName) } | ForEach-Object {
+                                $uString = if ($_.QuietUninstallString) { $_.QuietUninstallString } else { $_.UninstallString }
+                                if (-not [string]::IsNullOrWhiteSpace($uString)) {
+                                    $nativeApps.Add([PSCustomObject]@{
+                                        Name             = $_.DisplayName
+                                        Id               = $_.PSChildName
+                                        Version          = if ($_.DisplayVersion) { $_.DisplayVersion } else { "Unknown" }
+                                        Extra            = ""
+                                        Source           = "Registry (Native)"
+                                        HasUpdate        = $false
+                                        Manager          = "Native"
+                                        UninstallCommand = $uString
+                                        IsSelected       = $false
+                                    })
+                                }
+                            }
+                        }
+                        $combinedResults += @($nativeApps | Group-Object Name | ForEach-Object { $_.Group[0] })
+
+                        if ($IsAdmin) {
+                            $appxPackages = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue
+                        } else {
+                            $appxPackages = Get-AppxPackage -ErrorAction SilentlyContinue
+                        }
+
+                        $appxPackages | Where-Object { $_.IsFramework -eq $false -and $_.NonRemovable -eq $false } | ForEach-Object {
+                            $combinedResults += [PSCustomObject]@{
+                                Name             = $_.Name
+                                Id               = $_.PackageFullName
+                                Version          = $_.Version
+                                Extra            = ""
+                                Source           = "Appx (Native)"
+                                HasUpdate        = $false
+                                Manager          = "NativeAppx"
+                                UninstallCommand = $null
+                                IsSelected       = $false
                             }
                         }
                     }
-                    $combinedResults += @($nativeApps | Group-Object Name | ForEach-Object { $_.Group[0] })
 
-                    if ($IsAdmin) {
-                        $appxPackages = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue
-                    } else {
-                        $appxPackages = Get-AppxPackage -ErrorAction SilentlyContinue
-                    }
-
-                    $appxPackages | Where-Object { $_.IsFramework -eq $false -and $_.NonRemovable -eq $false } | ForEach-Object {
-                        $combinedResults += [PSCustomObject]@{
-                            Name             = $_.Name
-                            Id               = $_.PackageFullName
-                            Version          = $_.Version
-                            Extra            = ""
-                            Source           = "Appx (Native)"
-                            HasUpdate        = $false
-                            Manager          = "NativeAppx"
-                            UninstallCommand = $null
-                            IsSelected       = $false
+                    # 2. Collect parallel Chocolatey results (if started)
+                    if ($chocoListPs -and $chocoListAsync -and $chocoOutPs -and $chocoOutAsync) {
+                        $parsedChoco = @($chocoListPs.EndInvoke($chocoListAsync))
+                        $updatesRes  = $chocoOutPs.EndInvoke($chocoOutAsync)
+                        $updates = if ($updatesRes -and $updatesRes.Count -gt 0) { $updatesRes[0] } else { @{} }
+                        foreach ($p in $parsedChoco) {
+                            if ($updates -is [hashtable] -and $updates.ContainsKey($p.Id)) {
+                                $p.HasUpdate = $true
+                                $p.Extra = $updates[$p.Id]
+                            }
                         }
+                        $combinedResults += $parsedChoco
                     }
+                }
+                finally {
+                    if ($chocoListPs) { try { $chocoListPs.Dispose() } catch {} }
+                    if ($chocoOutPs)  { try { $chocoOutPs.Dispose() } catch {} }
                 }
 
                 $Hash.Result = $combinedResults
@@ -5894,8 +6032,11 @@ $bgJobBlock = {
                 $Hash.ActiveChildPid = $null
                 $payload = $Query
                 try {
+                    $workerCount = if ($payload.PSObject.Properties['ParallelWorkers'] -and $payload.ParallelWorkers -ge 1) { [Math]::Min(3, [int]$payload.ParallelWorkers) } else { 2 }
                     $cfg = Get-WinBackupDefaultConfig
                     $cfg.excludeSteamGames = [bool]$payload.ExcludeSteamGames
+                    $cfg.robocopyThreads = [Math]::Max(2, [int][Math]::Floor(8 / $workerCount))
+
                     $ctx = Get-CurrentUserContext
                     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
                     $backupDir = Join-Path -Path $payload.DestinationRoot -ChildPath ("WinBackup_{0}_{1}" -f $ctx.ComputerName, $stamp)
@@ -5903,10 +6044,12 @@ $bgJobBlock = {
 
                     if (-not $isDryRun) {
                         Ensure-WBDirectory -Path $backupDir
-                        Initialize-WBLogFile -Path (Join-Path -Path $backupDir -ChildPath 'backup.log')
+                        $logPath = Join-Path -Path $backupDir -ChildPath 'backup.log'
+                        Initialize-WBLogFile -Path $logPath
+                        $Hash.WBLogFilePath = $logPath
                     }
 
-                    Write-WBLog "Starting WinBackup ($(if ($isDryRun) { 'DRY-RUN' } else { 'LIVE' }))" -Level INFO
+                    Write-WBLog "Starting WinBackup ($(if ($isDryRun) { 'DRY-RUN' } else { 'LIVE' }), Workers: $workerCount, Robocopy /MT:$($cfg.robocopyThreads))" -Level INFO
                     Write-WBLog "Source: $($ctx.UserDomain)\$($ctx.UserName) on $($ctx.ComputerName) ($($ctx.OSCaption))" -Level INFO
                     Write-WBLog "Target: $backupDir" -Level INFO
                     Write-WBLog "Categories: $($payload.Categories -join ', ')" -Level INFO
@@ -5923,56 +6066,112 @@ $bgJobBlock = {
                     $allOrder = @('UserData', 'AppData', 'BrowserData', 'Credentials', 'WifiProfiles', 'InstalledApps')
                     $orderedCategories = @($allOrder | Where-Object { $payload.Categories -contains $_ })
                     $totalCategories = $orderedCategories.Count
-                    $categoryIndex = 0
                     $workflowStart = Get-Date
                     $results = [ordered]@{}
 
-                    foreach ($category in $orderedCategories) {
+                    $runSingleBackupCategory = {
+                        param($category, $catIdx, $totCats, $backupDir, $cfg, $payload, $isDryRun, $sharedHash, $reportProgress)
+                        $script:WBSyncHash = $sharedHash
                         Test-WBCancelled
-                        $categoryIndex++
-                        $activity = "[$categoryIndex/$totalCategories] $category"
-                        $Hash.StatusMsg = "$activity..."
-                        Write-WBLog "--- Category $categoryIndex of ${totalCategories}: $category ---" -Level INFO
+                        $activity = "[$catIdx/$totCats] $category"
+                        Write-WBLog "--- Category $catIdx of ${totCats}: $category ---" -Level INFO
                         $categoryStart = Get-Date
-
+                        $catRes = $null
                         switch ($category) {
                             'UserData' {
-                                $results['UserData'] = Backup-UserData -BackupDir $backupDir -Config $cfg `
+                                $catRes = Backup-UserData -BackupDir $backupDir -Config $cfg `
                                     -SelectedFolders $payload.SelectedFolders `
                                     -SelectedDotfiles $payload.SelectedDotfiles `
                                     -ExtraExcludeDirs $payload.ExtraExcludeDirs `
                                     -ExtraExcludeFiles $payload.ExtraExcludeFiles `
-                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                                    -DryRun:$isDryRun -ShowProgress:($reportProgress -and -not $isDryRun) -Activity $activity
                             }
                             'AppData' {
-                                $results['AppData'] = Backup-AppData -BackupDir $backupDir -Config $cfg `
+                                $catRes = Backup-AppData -BackupDir $backupDir -Config $cfg `
                                     -SelectedScopes $payload.SelectedAppDataScopes `
                                     -SelectedAppDataItems $payload.SelectedAppDataItems `
                                     -ExtraExcludeDirs $payload.ExtraExcludeDirs `
                                     -ExtraExcludeFiles $payload.ExtraExcludeFiles `
-                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                                    -DryRun:$isDryRun -ShowProgress:($reportProgress -and -not $isDryRun) -Activity $activity
                             }
                             'BrowserData' {
-                                $results['BrowserData'] = Backup-BrowserData -BackupDir $backupDir -Config $cfg `
+                                $catRes = Backup-BrowserData -BackupDir $backupDir -Config $cfg `
                                     -SelectedBrowsers $payload.SelectedBrowsers `
                                     -CloseRunningBrowsers:([bool]$payload.CloseRunningBrowsers) `
-                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                                    -DryRun:$isDryRun -ShowProgress:($reportProgress -and -not $isDryRun) -Activity $activity
                             }
                             'Credentials' {
-                                $results['Credentials'] = Backup-WindowsCredentials -BackupDir $backupDir `
+                                $catRes = Backup-WindowsCredentials -BackupDir $backupDir `
                                     -EncryptionPassword $payload.EncryptionPassword -DryRun:$isDryRun
                             }
                             'WifiProfiles' {
-                                $results['WifiProfiles'] = Backup-WifiProfiles -BackupDir $backupDir `
+                                $catRes = Backup-WifiProfiles -BackupDir $backupDir `
                                     -EncryptionPassword $payload.EncryptionPassword -DryRun:$isDryRun
                             }
                             'InstalledApps' {
-                                $results['InstalledApps'] = Backup-InstalledApps -BackupDir $backupDir -Config $cfg -DryRun:$isDryRun
+                                $catRes = Backup-InstalledApps -BackupDir $backupDir -Config $cfg -DryRun:$isDryRun
                             }
                         }
-
                         $categoryElapsed = (Get-Date) - $categoryStart
                         Write-WBLog ("Category {0} finished in {1}." -f $category, (Format-Duration -Seconds $categoryElapsed.TotalSeconds)) -Level INFO
+                        return $catRes
+                    }
+
+                    if ($workerCount -gt 1 -and $totalCategories -gt 1 -and $Hash.RunspacePool) {
+                        $pending = New-Object System.Collections.Queue
+                        for ($i = 0; $i -lt $totalCategories; $i++) {
+                            $pending.Enqueue([PSCustomObject]@{ Category = $orderedCategories[$i]; Index = ($i + 1) })
+                        }
+                        $running = New-Object System.Collections.Generic.List[object]
+                        $completedCount = 0
+
+                        try {
+                            while ($pending.Count -gt 0 -or $running.Count -gt 0) {
+                                if ($Hash.CancelRequested) {
+                                    foreach ($r in $running) { try { $r.PS.BeginStop($null, $null) | Out-Null } catch {} }
+                                    throw 'Operation cancelled by user.'
+                                }
+
+                                while ($pending.Count -gt 0 -and $running.Count -lt $workerCount) {
+                                    $next = $pending.Dequeue()
+                                    $subPs = [PowerShell]::Create().AddScript($runSingleBackupCategory).AddArgument($next.Category).AddArgument($next.Index).AddArgument($totalCategories).AddArgument($backupDir).AddArgument($cfg).AddArgument($payload).AddArgument($isDryRun).AddArgument($Hash).AddArgument($false)
+                                    $subPs.RunspacePool = $Hash.RunspacePool
+                                    $subAsync = $subPs.BeginInvoke()
+                                    $running.Add([PSCustomObject]@{ Category = $next.Category; PS = $subPs; Async = $subAsync })
+                                }
+
+                                $activeNames = @($running | ForEach-Object { $_.Category }) -join ', '
+                                $Hash.StatusMsg = "Backing up ($completedCount/$totalCategories done, active: $activeNames)"
+                                $Hash.Progress = [int][Math]::Floor(($completedCount * 100.0) / $totalCategories)
+
+                                $finishedNow = @($running | Where-Object { $_.Async.IsCompleted })
+                                foreach ($fin in $finishedNow) {
+                                    $out = $fin.PS.EndInvoke($fin.Async)
+                                    $results[$fin.Category] = if ($out -and $out.Count -gt 0) { $out[-1] } else { $null }
+                                    try { $fin.PS.Dispose() } catch {}
+                                    [void]$running.Remove($fin)
+                                    $completedCount++
+                                }
+
+                                if ($running.Count -gt 0 -and $finishedNow.Count -eq 0) {
+                                    Start-Sleep -Milliseconds 120
+                                }
+                            }
+                            $Hash.Progress = 100
+                        }
+                        finally {
+                            foreach ($r in $running) {
+                                try { $r.PS.BeginStop($null, $null) | Out-Null } catch {}
+                                try { $r.PS.Dispose() } catch {}
+                            }
+                        }
+                    }
+                    else {
+                        for ($i = 0; $i -lt $totalCategories; $i++) {
+                            $cat = $orderedCategories[$i]
+                            $Hash.StatusMsg = "[$($i + 1)/$totalCategories] $cat..."
+                            $results[$cat] = & $runSingleBackupCategory $cat ($i + 1) $totalCategories $backupDir $cfg $payload $isDryRun $Hash $true
+                        }
                     }
 
                     if (-not $isDryRun) {
@@ -5996,6 +6195,7 @@ $bgJobBlock = {
                 }
                 finally {
                     Reset-WBLogFile
+                    $Hash.WBLogFilePath = $null
                     $Hash.ActiveChildPid = $null
                 }
             }
@@ -6006,7 +6206,10 @@ $bgJobBlock = {
                 $Hash.ActiveChildPid = $null
                 $payload = $Query
                 try {
+                    $workerCount = if ($payload.PSObject.Properties['ParallelWorkers'] -and $payload.ParallelWorkers -ge 1) { [Math]::Min(3, [int]$payload.ParallelWorkers) } else { 2 }
                     $cfg = Get-WinBackupDefaultConfig
+                    $cfg.robocopyThreads = [Math]::Max(2, [int][Math]::Floor(8 / $workerCount))
+
                     $targetDir = $payload.BackupDir
                     $isDryRun = [bool]$payload.DryRun
                     $policy = [string]$payload.ConflictPolicy
@@ -6023,10 +6226,12 @@ $bgJobBlock = {
                     }
 
                     if (-not $isDryRun) {
-                        Initialize-WBLogFile -Path (Join-Path -Path $targetDir -ChildPath ("restore_$stamp.log"))
+                        $logPath = Join-Path -Path $targetDir -ChildPath ("restore_$stamp.log")
+                        Initialize-WBLogFile -Path $logPath
+                        $Hash.WBLogFilePath = $logPath
                     }
 
-                    Write-WBLog "Starting WinBackup Restore ($(if ($isDryRun) { 'DRY-RUN' } else { 'LIVE' }))" -Level INFO
+                    Write-WBLog "Starting WinBackup Restore ($(if ($isDryRun) { 'DRY-RUN' } else { 'LIVE' }), Workers: $workerCount, Robocopy /MT:$($cfg.robocopyThreads))" -Level INFO
                     Write-WBLog "Backup Source: $targetDir (from $($manifest.source.ComputerName) / $($manifest.source.UserName) at $($manifest.createdAt))" -Level INFO
                     Write-WBLog "Categories: $($payload.Categories -join ', ') | Conflict Policy: $policy" -Level INFO
                     if (-not (Test-WBIsAdmin)) {
@@ -6036,36 +6241,34 @@ $bgJobBlock = {
                     $allOrder = @('UserData', 'AppData', 'BrowserData', 'Credentials', 'WifiProfiles', 'InstalledApps')
                     $orderedCategories = @($allOrder | Where-Object { $payload.Categories -contains $_ })
                     $totalCategories = $orderedCategories.Count
-                    $categoryIndex = 0
 
-                    foreach ($category in $orderedCategories) {
+                    $runSingleRestoreCategory = {
+                        param($category, $catIdx, $totCats, $targetDir, $cfg, $manifest, $payload, $policy, $preRestoreRoot, $isDryRun, $sharedHash, $reportProgress)
+                        $script:WBSyncHash = $sharedHash
                         Test-WBCancelled
-                        $categoryIndex++
-                        $activity = "[$categoryIndex/$totalCategories] Restore $category"
-                        $Hash.StatusMsg = "$activity..."
-                        Write-WBLog "--- Category $categoryIndex of ${totalCategories}: $category ---" -Level INFO
-
+                        $activity = "[$catIdx/$totCats] Restore $category"
+                        Write-WBLog "--- Category $catIdx of ${totCats}: $category ---" -Level INFO
                         switch ($category) {
                             'UserData' {
                                 Restore-UserData -BackupDir $targetDir -Config $cfg `
                                     -SelectedFolders $payload.SelectedFolders `
                                     -SelectedDotfiles $payload.SelectedDotfiles `
                                     -ConflictPolicy $policy -PreRestoreRoot $preRestoreRoot `
-                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                                    -DryRun:$isDryRun -ShowProgress:($reportProgress -and -not $isDryRun) -Activity $activity
                             }
                             'AppData' {
                                 Restore-AppData -BackupDir $targetDir -Config $cfg `
                                     -SelectedScopes $payload.SelectedAppDataScopes `
                                     -SelectedAppDataItems $payload.SelectedAppDataItems `
                                     -ConflictPolicy $policy -PreRestoreRoot $preRestoreRoot `
-                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                                    -DryRun:$isDryRun -ShowProgress:($reportProgress -and -not $isDryRun) -Activity $activity
                             }
                             'BrowserData' {
                                 Restore-BrowserData -BackupDir $targetDir -Config $cfg -Manifest $manifest `
                                     -SelectedBrowsers $payload.SelectedBrowsers `
                                     -CloseRunningBrowsers:([bool]$payload.CloseRunningBrowsers) `
                                     -ConflictPolicy $policy -PreRestoreRoot $preRestoreRoot `
-                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                                    -DryRun:$isDryRun -ShowProgress:($reportProgress -and -not $isDryRun) -Activity $activity
                             }
                             'Credentials' {
                                 Restore-WindowsCredentials -BackupDir $targetDir `
@@ -6082,6 +6285,62 @@ $bgJobBlock = {
                         }
                     }
 
+                    if ($workerCount -gt 1 -and $totalCategories -gt 1 -and $Hash.RunspacePool) {
+                        $pending = New-Object System.Collections.Queue
+                        for ($i = 0; $i -lt $totalCategories; $i++) {
+                            $pending.Enqueue([PSCustomObject]@{ Category = $orderedCategories[$i]; Index = ($i + 1) })
+                        }
+                        $running = New-Object System.Collections.Generic.List[object]
+                        $completedCount = 0
+
+                        try {
+                            while ($pending.Count -gt 0 -or $running.Count -gt 0) {
+                                if ($Hash.CancelRequested) {
+                                    foreach ($r in $running) { try { $r.PS.BeginStop($null, $null) | Out-Null } catch {} }
+                                    throw 'Operation cancelled by user.'
+                                }
+
+                                while ($pending.Count -gt 0 -and $running.Count -lt $workerCount) {
+                                    $next = $pending.Dequeue()
+                                    $subPs = [PowerShell]::Create().AddScript($runSingleRestoreCategory).AddArgument($next.Category).AddArgument($next.Index).AddArgument($totalCategories).AddArgument($targetDir).AddArgument($cfg).AddArgument($manifest).AddArgument($payload).AddArgument($policy).AddArgument($preRestoreRoot).AddArgument($isDryRun).AddArgument($Hash).AddArgument($false)
+                                    $subPs.RunspacePool = $Hash.RunspacePool
+                                    $subAsync = $subPs.BeginInvoke()
+                                    $running.Add([PSCustomObject]@{ Category = $next.Category; PS = $subPs; Async = $subAsync })
+                                }
+
+                                $activeNames = @($running | ForEach-Object { $_.Category }) -join ', '
+                                $Hash.StatusMsg = "Restoring ($completedCount/$totalCategories done, active: $activeNames)"
+                                $Hash.Progress = [int][Math]::Floor(($completedCount * 100.0) / $totalCategories)
+
+                                $finishedNow = @($running | Where-Object { $_.Async.IsCompleted })
+                                foreach ($fin in $finishedNow) {
+                                    $null = $fin.PS.EndInvoke($fin.Async)
+                                    try { $fin.PS.Dispose() } catch {}
+                                    [void]$running.Remove($fin)
+                                    $completedCount++
+                                }
+
+                                if ($running.Count -gt 0 -and $finishedNow.Count -eq 0) {
+                                    Start-Sleep -Milliseconds 120
+                                }
+                            }
+                            $Hash.Progress = 100
+                        }
+                        finally {
+                            foreach ($r in $running) {
+                                try { $r.PS.BeginStop($null, $null) | Out-Null } catch {}
+                                try { $r.PS.Dispose() } catch {}
+                            }
+                        }
+                    }
+                    else {
+                        for ($i = 0; $i -lt $totalCategories; $i++) {
+                            $cat = $orderedCategories[$i]
+                            $Hash.StatusMsg = "[$($i + 1)/$totalCategories] Restore $cat..."
+                            & $runSingleRestoreCategory $cat ($i + 1) $totalCategories $targetDir $cfg $manifest $payload $policy $preRestoreRoot $isDryRun $Hash $true
+                        }
+                    }
+
                     if ($preRestoreRoot -and (Test-Path -LiteralPath $preRestoreRoot)) {
                         Write-WBLog "Pre-restore backups of overwritten files were saved to: $preRestoreRoot" -Level INFO
                     }
@@ -6091,6 +6350,7 @@ $bgJobBlock = {
                 }
                 finally {
                     Reset-WBLogFile
+                    $Hash.WBLogFilePath = $null
                     $Hash.ActiveChildPid = $null
                 }
             }
@@ -6143,52 +6403,214 @@ function Add-LogLineToUi {
     }
 }
 
-function Start-WingetJob($Action, $Query, $Id, $StatusMsg, $IsAdmin = $false, $CreateRestore = $false, $Manager = "Winget") {
-    # Check if a job is already running and warn the user
-    if ($script:IsJobRunning) {
-        [System.Windows.MessageBox]::Show("A task is currently running in the background.`n`nPlease wait for it to finish or click 'Stop' before starting a new action.", "Task in Progress", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning)
+function Stop-WinToolsJob {
+    param([Parameter(Mandatory = $true)]$Job)
+
+    if (-not $Job -or $Job.Stopping) { return }
+    $Job.Stopping = $true
+    $Job.Hash.CancelRequested = $true
+    $Job.Hash.StatusMsg = "Stopping $($Job.Action)..."
+    if ($Job.StopButton) { $Job.StopButton.IsEnabled = $false }
+
+    if ($Job.Hash.ActiveChildPids) {
+        foreach ($pidKey in @($Job.Hash.ActiveChildPids.Keys)) {
+            try { Stop-Process -Id $pidKey -Force -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+    if ($Job.Hash.ActiveChildPid) {
+        try { Stop-Process -Id $Job.Hash.ActiveChildPid -Force -ErrorAction SilentlyContinue } catch {}
+    }
+
+    try { $Job.PS.BeginStop($null, $null) | Out-Null } catch {}
+
+    # Terminate winget only if no other active job is also using winget
+    if ($Job.Action -in @('Search', 'Installed', 'Install', 'Uninstall', 'Update', 'ShowDetails', 'UtilWingetRepair', 'WinBackup_Run', 'WinBackup_Restore')) {
+        $otherWinget = @($script:ActiveJobs | Where-Object {
+            $_.JobId -ne $Job.JobId -and -not $_.Stopping -and $_.Action -in @('Search', 'Installed', 'Install', 'Uninstall', 'Update', 'ShowDetails', 'UtilWingetRepair', 'WinBackup_Run', 'WinBackup_Restore')
+        })
+        if ($otherWinget.Count -eq 0) {
+            Get-Process -Name winget -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function New-ActiveTaskRow {
+    param([Parameter(Mandatory = $true)]$Job)
+
+    $row = New-Object System.Windows.Controls.DockPanel
+    $row.Margin = New-Object System.Windows.Thickness(0, 2, 0, 2)
+
+    $stopBtn = New-Object System.Windows.Controls.Button
+    $stopBtn.Content = 'Stop'
+    $stopBtn.Padding = New-Object System.Windows.Thickness(10, 1, 10, 1)
+    $stopBtn.FontSize = 11
+    $stopBtn.FontWeight = 'Bold'
+    $stopBtn.Background = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#CC3333'))
+    $stopBtn.Foreground = [System.Windows.Media.Brushes]::White
+    $stopBtn.Margin = New-Object System.Windows.Thickness(8, 0, 0, 0)
+    [System.Windows.Controls.DockPanel]::SetDock($stopBtn, 'Right')
+
+    $pbar = New-Object System.Windows.Controls.ProgressBar
+    $pbar.Width = 110
+    $pbar.Height = 12
+    $pbar.IsIndeterminate = $true
+    $pbar.Margin = New-Object System.Windows.Thickness(8, 0, 0, 0)
+    $pbar.VerticalAlignment = 'Center'
+    [System.Windows.Controls.DockPanel]::SetDock($pbar, 'Right')
+
+    $lbl = New-Object System.Windows.Controls.TextBlock
+    $lbl.Text = "[#$($Job.JobId)] $($Job.Hash.StatusMsg)"
+    $lbl.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#D4D4D4'))
+    $lbl.FontSize = 11
+    $lbl.VerticalAlignment = 'Center'
+    $lbl.TextTrimming = 'CharacterEllipsis'
+
+    $row.Children.Add($stopBtn) | Out-Null
+    $row.Children.Add($pbar) | Out-Null
+    $row.Children.Add($lbl) | Out-Null
+
+    $jobRef = $Job
+    $stopBtn.Add_Click({
+        Stop-WinToolsJob -Job $jobRef
+    }.GetNewClosure())
+
+    $Job.UiRow = $row
+    $Job.UiLabel = $lbl
+    $Job.UiProgress = $pbar
+    $Job.StopButton = $stopBtn
+    $ActiveTasksPanel.Children.Add($row) | Out-Null
+}
+
+function Update-ActiveTasksUi {
+    $count = $script:ActiveJobs.Count
+    if ($count -eq 0) {
+        $ActiveTasksBorder.Visibility = 'Collapsed'
+        $JobProgress.IsIndeterminate = $false
+        $JobProgress.Visibility = 'Hidden'
+        $StopJobBtn.Visibility = 'Hidden'
         return
     }
 
-    # Recreate runspace cleanly if previous job was forcefully stopped or runspace broke
-    if ($script:WasJobStopped -or $null -eq $script:runspace -or $script:runspace.RunspaceStateInfo.State -ne 'Opened') {
-        try { if ($script:runspace) { $script:runspace.Close(); $script:runspace.Dispose() } } catch {}
-        $script:runspace = New-WorkerRunspace
-        $script:WasJobStopped = $false
+    $StopJobBtn.Visibility = 'Visible'
+    $StopJobBtn.IsEnabled = $true
+
+    if ($count -eq 1) {
+        $ActiveTasksBorder.Visibility = 'Collapsed'
+        $StopJobBtn.Content = 'Stop'
+        $j = $script:ActiveJobs[0]
+        $JobProgress.Visibility = 'Visible'
+        if ($null -ne $j.Hash.Progress) {
+            if ($JobProgress.IsIndeterminate) { $JobProgress.IsIndeterminate = $false }
+            $pct = [math]::Min(100, [math]::Max(0, [int]$j.Hash.Progress))
+            $JobProgress.Value = $pct
+            $StatusText.Text = "$($j.Hash.StatusMsg) - $pct%"
+        } else {
+            $JobProgress.IsIndeterminate = $true
+            $StatusText.Text = $j.Hash.StatusMsg
+        }
+    } else {
+        $ActiveTasksBorder.Visibility = 'Visible'
+        $StopJobBtn.Content = "Stop All ($count)"
+        $JobProgress.Visibility = 'Visible'
+        $JobProgress.IsIndeterminate = $true
+        $names = @($script:ActiveJobs | ForEach-Object { "#$($_.JobId) $($_.Action)" }) -join ', '
+        $StatusText.Text = "$count tasks running in parallel ($names)"
     }
 
-    $script:IsJobRunning = $true
-    $script:LastLogWasProgress = $false
+    foreach ($j in $script:ActiveJobs) {
+        if ($j.UiLabel) {
+            if ($null -ne $j.Hash.Progress) {
+                $pct = [math]::Min(100, [math]::Max(0, [int]$j.Hash.Progress))
+                $j.UiProgress.IsIndeterminate = $false
+                $j.UiProgress.Value = $pct
+                $j.UiLabel.Text = "[#$($j.JobId)] $($j.Hash.StatusMsg) - $pct%"
+            } else {
+                $j.UiProgress.IsIndeterminate = $true
+                $j.UiLabel.Text = "[#$($j.JobId)] $($j.Hash.StatusMsg)"
+            }
+        }
+    }
+}
 
-    # Clear the live log UI and Queue
-    $script:LogBuffer.Clear()
-    $LogTextBox.Clear()
-    $dummy = [string]::Empty
-    while ($syncHash.LogQueue.TryDequeue([ref]$dummy)) {}
+function Start-WingetJob($Action, $Query, $Id, $StatusMsg, $IsAdmin = $false, $CreateRestore = $false, $Manager = "Winget") {
+    # Check conflict-group safety policy instead of blocking all tasks globally
+    $check = Test-CanStartJob -Action $Action -ActiveJobs $script:ActiveJobs.ToArray()
+    if (-not $check.Allowed) {
+        $blocker = $check.BlockingJob
+        [System.Windows.MessageBox]::Show(
+            "Cannot start '$Action' right now because '[#$($blocker.JobId)] $($blocker.Action)' is already running in the '$($check.Group)' group.`n`nIndependent tasks (like Search or Backup/Verify) can still run in parallel. Wait for the conflicting task to finish or click Stop.",
+            "Conflicting Task in Progress",
+            [System.Windows.MessageBoxButton]::OK,
+            [System.Windows.MessageBoxImage]::Warning
+        ) | Out-Null
+        return
+    }
+
+    if ($null -eq $script:runspacePool -or $script:runspacePool.RunspacePoolStateInfo.State -ne 'Opened') {
+        try { if ($script:runspacePool) { $script:runspacePool.Close(); $script:runspacePool.Dispose() } } catch {}
+        $script:runspacePool = New-WorkerRunspacePool -MaxRunspaces 8
+    }
+
+    $jobId = $script:NextJobId
+    $script:NextJobId++
+
+    # Only clear the live console log when starting fresh with no other jobs running
+    if ($script:ActiveJobs.Count -eq 0) {
+        $script:LastLogWasProgress = $false
+        $script:LogBuffer.Clear()
+        $LogTextBox.Clear()
+        $dummy = [string]::Empty
+        while ($syncHash.LogQueue.TryDequeue([ref]$dummy)) {}
+    } else {
+        $syncHash.LogQueue.Enqueue("`r`n--- [#$jobId $Action] Started in parallel ---")
+    }
 
     # Auto-expand the log panel if we are making system changes
     if ($Action -in @('Install', 'Uninstall', 'Update', 'UtilSystemScan', 'UtilResetWU', 'UtilRestorePoint', 'UtilLongPath', 'UtilDisableLongPath', 'UtilResetNet', 'UtilSMB', 'UtilDisableSMB', 'UtilFileSharing', 'UtilDisableFileSharing', 'UtilHibernateOn', 'UtilHibernateOff', 'UtilFastStartupOn', 'UtilFastStartupOff', 'UtilDriverUpdate', 'UtilSDIO', 'UtilWingetRepair', 'UtilStoreRepair', 'UtilDiskCleanup', 'UtilIconCache', 'UtilClearLogs', 'ApplyOptimizations', 'UtilExportODBC', 'UtilImportODBC', 'WinBackup_Run', 'WinBackup_Restore', 'WinBackup_Verify')) {
         $LogExpander.IsExpanded = $true
     }
 
-    # Activate Progress Bar and Stop Button
-    $JobProgress.Visibility = 'Visible'
-    $JobProgress.IsIndeterminate = $true
-    $JobProgress.Value = 0
-    $StopJobBtn.Visibility = 'Visible'
-    $StopJobBtn.IsEnabled = $true
+    $jobHash = [hashtable]::Synchronized(@{
+        JobId           = $jobId
+        JobPrefix       = "[#$jobId]"
+        Action          = $Action
+        ConflictGroup   = $check.Group
+        StatusMsg       = $StatusMsg
+        Progress        = $null
+        Result          = $null
+        CancelRequested = $false
+        ActiveChildPid  = $null
+        ActiveChildPids = [System.Collections.Concurrent.ConcurrentDictionary[int, bool]]::new()
+        LogQueue        = $syncHash.LogQueue
+        AppPath         = $syncHash.AppPath
+        RunspacePool    = $script:runspacePool
+        TargetApps      = $syncHash.TargetApps
+        WBLogLock       = [object]::new()
+        WBLogFilePath   = $null
+    })
 
-    $StatusText.Text = $StatusMsg
-    $syncHash.Action = $Action
-    $syncHash.Result = $null
-    $syncHash.Progress = $null
-    $syncHash.StatusMsg = $StatusMsg
-    $syncHash.CancelRequested = $false
-    $syncHash.ActiveChildPid = $null
+    $ps = [PowerShell]::Create().AddScript($bgJobBlock).AddArgument($Action).AddArgument($Query).AddArgument($Id).AddArgument($jobHash).AddArgument($IsAdmin).AddArgument($CreateRestore).AddArgument($Manager)
+    $ps.RunspacePool = $script:runspacePool
+    $asyncRes = $ps.BeginInvoke()
 
-    $script:psInstance = [PowerShell]::Create().AddScript($bgJobBlock).AddArgument($Action).AddArgument($Query).AddArgument($Id).AddArgument($syncHash).AddArgument($IsAdmin).AddArgument($CreateRestore).AddArgument($Manager)
-    $script:psInstance.Runspace = $script:runspace
-    $script:asyncResult = $script:psInstance.BeginInvoke()
+    $jobObj = [PSCustomObject]@{
+        JobId         = $jobId
+        Action        = $Action
+        ConflictGroup = $check.Group
+        PS            = $ps
+        AsyncResult   = $asyncRes
+        Hash          = $jobHash
+        Stopping      = $false
+        UiRow         = $null
+        UiLabel       = $null
+        UiProgress    = $null
+        StopButton    = $null
+    }
+
+    $script:ActiveJobs.Add($jobObj)
+    New-ActiveTaskRow -Job $jobObj
+    Update-ActiveTasksUi
+
     if (-not $timer.IsEnabled) { $timer.Start() }
 }
 
@@ -6228,38 +6650,29 @@ $timer.Add_Tick({
         $LogTextBox.ScrollToEnd()
     }
 
-    # Check if a live percentage was reported back from Winget (for the GUI bar)
-    if ($syncHash.Progress -ne $null) {
-        if ($JobProgress.IsIndeterminate) {
-            $JobProgress.IsIndeterminate = $false
-        }
-        $clampedPct = [math]::Min(100, [math]::Max(0, [int]$syncHash.Progress))
-        $JobProgress.Value = $clampedPct
-        $StatusText.Text = "$($syncHash.StatusMsg) - $clampedPct%"
-    }
+    if ($script:ActiveJobs.Count -eq 0) { return }
 
-    if ($script:asyncResult -ne $null -and $script:asyncResult.IsCompleted) {
+    $completedJobs = @($script:ActiveJobs | Where-Object { $_.AsyncResult -ne $null -and $_.AsyncResult.IsCompleted })
+
+    foreach ($job in $completedJobs) {
         try {
-            $script:psInstance.EndInvoke($script:asyncResult)
+            $job.PS.EndInvoke($job.AsyncResult)
         } catch {
-            $syncHash.Result = "Error: Operation was cancelled by the user."
+            $job.Hash.Result = "Error: Operation was cancelled by the user."
         }
 
-        try { $script:psInstance.Dispose() } catch {}
-        $script:psInstance = $null
-        $script:asyncResult = $null
-        $syncHash.Progress = $null
-        $script:IsJobRunning = $false
+        try { $job.PS.Dispose() } catch {}
+        if ($job.UiRow) {
+            try { $ActiveTasksPanel.Children.Remove($job.UiRow) } catch {}
+        }
+        [void]$script:ActiveJobs.Remove($job)
 
-        $JobProgress.IsIndeterminate = $false
-        $JobProgress.Visibility = 'Hidden'
-        $StopJobBtn.Visibility = 'Hidden'
-
-        $res = $syncHash.Result
-        $action = $syncHash.Action
+        $res = $job.Hash.Result
+        $action = $job.Action
+        $targetApps = $job.Hash.TargetApps
 
         if ($res -is [string] -and $res -match "^Error") {
-            $StatusText.Text = "Operation failed: $res"
+            $StatusText.Text = "[#$($job.JobId)] Operation failed: $res"
         } else {
             switch ($action) {
                 'Search' {
@@ -6295,8 +6708,8 @@ $timer.Add_Tick({
                     $StatusText.Text = "Uninstallation finished. Scanning for leftovers..."
 
                     $allLeftovers = [System.Collections.Generic.List[psobject]]::new()
-                    if ($syncHash.TargetApps) {
-                        foreach ($app in $syncHash.TargetApps) {
+                    if ($targetApps) {
+                        foreach ($app in $targetApps) {
                             $mgr = if ($app.PSObject.Properties['Manager']) { $app.Manager } else { "Winget" }
                             $leftovers = Get-SafeLeftoverPaths -AppId $app.Id -AppName $app.Name -Manager $mgr
                             foreach ($l in $leftovers) { $allLeftovers.Add($l) }
@@ -6387,12 +6800,10 @@ $timer.Add_Tick({
 
                     $syncHash.TargetApps = $null
                     Start-WingetJob -Action "Installed" -Query "" -Id "" -StatusMsg "Refreshing installed packages..."
-                    return
                 }
                 'Update' {
                     $StatusText.Text = "Update finished."
                     Start-WingetJob -Action "Installed" -Query "" -Id "" -StatusMsg "Refreshing installed packages..."
-                    return
                 }
                 'ShowDetails' {
                     $StatusText.Text = "App details loaded."
@@ -6483,6 +6894,8 @@ $timer.Add_Tick({
             Update-PowerToggles
         }
     }
+
+    Update-ActiveTasksUi
 })
 
 # --- Privacy & Customization Check/Read Function (Data-Driven) ---
@@ -6529,22 +6942,11 @@ $ApplyOptimizeBtn.Add_Click({
 
 # 7. Map Button Clicks
 $StopJobBtn.Add_Click({
-    if ($script:psInstance -ne $null -and $script:asyncResult -ne $null -and $script:asyncResult.IsCompleted -eq $false) {
-        $StatusText.Text = "Stopping operation..."
+    if ($script:ActiveJobs.Count -gt 0) {
+        $StatusText.Text = "Stopping active task(s)..."
         $StopJobBtn.IsEnabled = $false
-        $script:WasJobStopped = $true
-        $syncHash.CancelRequested = $true
-
-        if ($syncHash.ActiveChildPid) {
-            try { Stop-Process -Id $syncHash.ActiveChildPid -Force -ErrorAction SilentlyContinue } catch {}
-        }
-
-        # Non-blocking async stop so the WPF UI never freezes
-        try { $script:psInstance.BeginStop($null, $null) | Out-Null } catch {}
-
-        # If a Winget operation was running, terminate winget cleanly
-        if ($syncHash.Action -in @('Search', 'Installed', 'Install', 'Uninstall', 'Update', 'ShowDetails', 'UtilWingetRepair', 'WinBackup_Run', 'WinBackup_Restore')) {
-            Get-Process -Name winget -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        foreach ($j in @($script:ActiveJobs)) {
+            Stop-WinToolsJob -Job $j
         }
     }
 })
@@ -7722,6 +8124,9 @@ $StartBackupBtn.Add_Click({
         if ($null -eq $encPassword) { return }
     }
 
+    $workerSel = $BackupWorkersCombo.SelectedItem
+    $parallelWorkers = if ($workerSel -and $workerSel.Tag) { [int]$workerSel.Tag } else { 2 }
+
     $payload = [PSCustomObject]@{
         DestinationRoot       = $destRoot
         Categories            = $selectedCategories.ToArray()
@@ -7735,6 +8140,7 @@ $StartBackupBtn.Add_Click({
         ExtraExcludeFiles     = (Split-ExclusionInput -Text $BackupExcludeFilesBox.Text)
         EncryptionPassword    = $encPassword
         CloseRunningBrowsers  = $closeBrowsers
+        ParallelWorkers       = $parallelWorkers
         DryRun                = $isDryRun
     }
 
@@ -8421,6 +8827,9 @@ $StartRestoreBtn.Add_Click({
         if ($null -eq $encPassword) { return }
     }
 
+    $workerSel = $RestoreWorkersCombo.SelectedItem
+    $parallelWorkers = if ($workerSel -and $workerSel.Tag) { [int]$workerSel.Tag } else { 2 }
+
     $payload = [PSCustomObject]@{
         BackupDir             = $script:CurrentRestoreSummary.BackupDir
         Categories            = $selectedCategories.ToArray()
@@ -8432,6 +8841,7 @@ $StartRestoreBtn.Add_Click({
         ConflictPolicy        = $policy
         EncryptionPassword    = $encPassword
         CloseRunningBrowsers  = $closeBrowsers
+        ParallelWorkers       = $parallelWorkers
         DryRun                = $isDryRun
     }
 
@@ -8465,21 +8875,19 @@ $Window.ShowDialog() | Out-Null
 # Clean shutdown of timers, running jobs, and background runspaces
 try { $timer.Stop() } catch {}
 $syncHash.StopPoller = $true
-$syncHash.CancelRequested = $true
-if ($syncHash.ActiveChildPid) {
-    try { Stop-Process -Id $syncHash.ActiveChildPid -Force -ErrorAction SilentlyContinue } catch {}
-}
 
-if ($script:psInstance) {
-    try { $script:psInstance.BeginStop($null, $null) | Out-Null } catch {}
-    try { $script:psInstance.Dispose() } catch {}
+foreach ($j in @($script:ActiveJobs)) {
+    try { Stop-WinToolsJob -Job $j } catch {}
+    try { $j.PS.Dispose() } catch {}
 }
+$script:ActiveJobs.Clear()
+
 if ($script:netPollerPS) {
     try { $script:netPollerPS.BeginStop($null, $null) | Out-Null } catch {}
     try { $script:netPollerPS.Dispose() } catch {}
 }
-if ($script:runspace) {
-    try { $script:runspace.Close() } catch {}
-    try { $script:runspace.Dispose() } catch {}
+if ($script:runspacePool) {
+    try { $script:runspacePool.Close() } catch {}
+    try { $script:runspacePool.Dispose() } catch {}
 }
 #endregion
