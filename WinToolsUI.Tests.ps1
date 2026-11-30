@@ -97,11 +97,11 @@ Assert-Test "All 14 preserved WinToolsUI O&O privacy settings exist in catalog" 
 
 # 5. OS Build Availability & Win10/Win11 Matrix Resolution
 Assert-Test "OS matrix resolution selects m10 on Win10 (19045) and m on Win11 (26100)" {
-    $withWin10 = $cat.Settings | Where-Object { $null -ne $_.PSObject.Properties['m10'] -and $null -ne $_.m10 } | Select-Object -First 1
+    $withWin10 = $cat.Settings | Where-Object { $null -ne (Get-OptProp $_ 'm10') } | Select-Object -First 1
     if ($null -eq $withWin10) { return $false }
     $m10 = Resolve-OptimizeSettingMatrix -Setting $withWin10 -Build 19045
     $m11 = Resolve-OptimizeSettingMatrix -Setting $withWin10 -Build 26100
-    return ([object]::ReferenceEquals($m10, $withWin10.m10) -and [object]::ReferenceEquals($m11, $withWin10.m))
+    return ([object]::ReferenceEquals($m10, (Get-OptProp $withWin10 'm10')) -and [object]::ReferenceEquals($m11, (Get-OptProp $withWin10 'm')))
 }
 
 # 6. Registry Path Conversion, Cell Parsing & Value Comparers
@@ -154,10 +154,37 @@ Assert-Test "ScanOptimizeStates runs in 'None' conflict group (non-blocking)" {
 # 10. Live Read-Only State Detection Smoke Test
 Assert-Test "Live read-only state detection works across Registry, PowerPlan, and ScheduledTask" {
     $pCache = Get-ActivePowerSettingsCache
-    $tCache = Get-ScheduledTasksStateCache
+    $tCache = Get-ScheduledTasksStateCache -TaskPaths $cat.TaskPaths
     $stTheme = Get-OptimizeSettingState -Setting $cat.ById['theme-mode-apps'] -PowerCache $pCache -TaskCache $tCache
     $stPlan  = Get-OptimizeSettingState -Setting $cat.ById['power-plan-selection'] -PowerCache $pCache -TaskCache $tCache
     return ($null -ne $stTheme -and $null -ne $stPlan)
+}
+
+# 11. Performance & Memory Hygiene Assertions
+Assert-Test "Fast JavaScriptSerializer catalog load completes in <250 ms" {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $null = Get-OptimizeCatalog -ForceReload
+    $sw.Stop()
+    Write-Host "  (Catalog load: $($sw.ElapsedMilliseconds) ms)" -ForegroundColor DarkGray
+    return ($sw.ElapsedMilliseconds -lt 250)
+}
+
+Assert-Test "Direct .NET Registry scan of Privacy category (111 settings) completes in <2000 ms" {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $b = Get-WindowsBuildNumber
+    foreach ($s in @($cat.ByFeature['Privacy'])) {
+        if (Test-OptimizeSettingAvailable -Setting $s -Build $b) {
+            $null = Get-OptimizeSettingState -Setting $s -Build $b
+        }
+    }
+    $sw.Stop()
+    Write-Host "  (Privacy category scan: $($sw.ElapsedMilliseconds) ms)" -ForegroundColor DarkGray
+    return ($sw.ElapsedMilliseconds -lt 2000)
+}
+
+Assert-Test "Optimize scanning never imports heavy ScheduledTasks or CimCmdlets modules" {
+    $loaded = @(Get-Module | Select-Object -ExpandProperty Name)
+    return (-not ($loaded -contains 'ScheduledTasks') -and -not ($loaded -contains 'CimCmdlets'))
 }
 
 Write-Host "`n=== Results: $passed passed, $failed failed ===" -ForegroundColor $(if ($failed -eq 0) { 'Green' } else { 'Red' })

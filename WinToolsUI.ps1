@@ -1020,6 +1020,18 @@ n5S7lkjOZbq/mMl8fsC44lmoDTcWMnk4bt0Y1kPDinwmE73jI2fZ+gRGcLGXbEYum2K1wlDConheL08m
 '@
 }
 
+function Get-OptProp {
+    param($Obj, [string]$Key)
+    if ($null -eq $Obj) { return $null }
+    if ($Obj -is [System.Collections.IDictionary]) {
+        if (([System.Collections.IDictionary]$Obj).Contains($Key)) { return $Obj[$Key] }
+        return $null
+    }
+    $p = $Obj.PSObject.Properties[$Key]
+    if ($null -ne $p) { return $p.Value }
+    return $null
+}
+
 function Get-OptimizeCatalog {
     param([switch]$ForceReload)
     if (-not $ForceReload -and $null -ne $script:OptimizeCatalogCache) {
@@ -1033,26 +1045,44 @@ function Get-OptimizeCatalog {
     $jsonText = $sr.ReadToEnd()
     $sr.Close(); $gz.Close(); $msIn.Close()
 
-    $raw = $jsonText | ConvertFrom-Json
+    Add-Type -AssemblyName System.Web.Extensions -ErrorAction SilentlyContinue
+    $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $ser.MaxJsonLength = 10485760
+    $raw = $ser.DeserializeObject($jsonText)
+    $jsonText = $null
+
     $byId = @{}
     $byFeature = @{}
+    $taskPaths = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
     $cats = Get-OptimizeCategoryDefinitions
     foreach ($c in $cats) { $byFeature[$c.Id] = New-Object System.Collections.ArrayList }
 
-    foreach ($s in @($raw.s)) {
-        $byId[$s.id] = $s
-        if (-not $byFeature.ContainsKey($s.f)) {
-            $byFeature[$s.f] = New-Object System.Collections.ArrayList
+    $settingsList = @($raw['s'])
+    foreach ($s in $settingsList) {
+        $byId[$s['id']] = $s
+        $fid = $s['f']
+        if (-not $byFeature.ContainsKey($fid)) {
+            $byFeature[$fid] = New-Object System.Collections.ArrayList
         }
-        [void]$byFeature[$s.f].Add($s)
+        [void]$byFeature[$fid].Add($s)
+        foreach ($matKey in @('m', 'm10')) {
+            if ($s.ContainsKey($matKey) -and $null -ne $s[$matKey]) {
+                foreach ($t in @($s[$matKey]['tg'])) {
+                    if ($t['k'] -eq 'ScheduledTask' -and $t['p']) {
+                        [void]$taskPaths.Add([string]$t['p'])
+                    }
+                }
+            }
+        }
     }
 
     $script:OptimizeCatalogCache = [PSCustomObject]@{
-        Version    = [string]$raw.v
-        Settings   = @($raw.s)
+        Version    = [string]$raw['v']
+        Settings   = $settingsList
         ById       = $byId
         ByFeature  = $byFeature
         Categories = $cats
+        TaskPaths  = @($taskPaths)
     }
     return $script:OptimizeCatalogCache
 }
@@ -1068,14 +1098,17 @@ function Test-OptimizeSettingAvailable {
         [int]$Build = 0
     )
     $bNum = Get-WindowsBuildNumber -OverrideBuild $Build
-    if ($null -eq $Setting.PSObject.Properties['b'] -or $null -eq $Setting.b -or @($Setting.b).Count -eq 0) {
+    $builds = Get-OptProp $Setting 'b'
+    if ($null -eq $builds -or @($builds).Count -eq 0) {
         return $true
     }
-    foreach ($range in @($Setting.b)) {
+    foreach ($range in @($builds)) {
         $minOk = $true
         $maxOk = $true
-        if ($null -ne $range.PSObject.Properties['min'] -and $null -ne $range.min) { $minOk = ($bNum -ge [int]$range.min) }
-        if ($null -ne $range.PSObject.Properties['max'] -and $null -ne $range.max) { $maxOk = ($bNum -le [int]$range.max) }
+        $rMin = Get-OptProp $range 'min'
+        $rMax = Get-OptProp $range 'max'
+        if ($null -ne $rMin) { $minOk = ($bNum -ge [int]$rMin) }
+        if ($null -ne $rMax) { $maxOk = ($bNum -le [int]$rMax) }
         if ($minOk -and $maxOk) { return $true }
     }
     return $false
@@ -1087,10 +1120,11 @@ function Resolve-OptimizeSettingMatrix {
         [int]$Build = 0
     )
     $bNum = Get-WindowsBuildNumber -OverrideBuild $Build
-    if ($bNum -lt 22000 -and $null -ne $Setting.PSObject.Properties['m10'] -and $null -ne $Setting.m10) {
-        return $Setting.m10
+    $m10 = Get-OptProp $Setting 'm10'
+    if ($bNum -lt 22000 -and $null -ne $m10) {
+        return $m10
     }
-    return $Setting.m
+    return (Get-OptProp $Setting 'm')
 }
 
 function ConvertTo-PSRegistryPath {
@@ -1254,17 +1288,90 @@ function Get-ActivePowerSettingsCache {
     return $cache
 }
 
-function Get-ScheduledTasksStateCache {
-    $cache = @{}
+function Get-OptimizeRegistryValueFast {
+    param(
+        [string]$RegPath,
+        [string]$ValueName,
+        [string]$ValueType
+    )
+    $res = [PSCustomObject]@{ Kind = 'Registry'; KeyExists = $false; ValExists = $false; Value = $null; Type = $ValueType }
+    if ([string]::IsNullOrWhiteSpace($RegPath)) { return $res }
+    $idx = $RegPath.IndexOf('\')
+    if ($idx -lt 0) { return $res }
+    $hive = $RegPath.Substring(0, $idx)
+    $sub = $RegPath.Substring($idx + 1)
+    $base = switch ($hive) {
+        'HKEY_CURRENT_USER'   { [Microsoft.Win32.Registry]::CurrentUser }
+        'HKCU'                { [Microsoft.Win32.Registry]::CurrentUser }
+        'HKEY_LOCAL_MACHINE'  { [Microsoft.Win32.Registry]::LocalMachine }
+        'HKLM'                { [Microsoft.Win32.Registry]::LocalMachine }
+        'HKEY_CLASSES_ROOT'   { [Microsoft.Win32.Registry]::ClassesRoot }
+        'HKCR'                { [Microsoft.Win32.Registry]::ClassesRoot }
+        'HKEY_USERS'          { [Microsoft.Win32.Registry]::Users }
+        'HKU'                 { [Microsoft.Win32.Registry]::Users }
+        'HKEY_CURRENT_CONFIG' { [Microsoft.Win32.Registry]::CurrentConfig }
+        default { $null }
+    }
+    if ($null -eq $base) { return $res }
+    $key = $null
     try {
-        $tasks = Get-ScheduledTask -ErrorAction SilentlyContinue
-        foreach ($t in $tasks) {
-            $full = ($t.TaskPath.TrimEnd('\') + '\' + $t.TaskName)
-            $stateStr = if ($t.State -eq 'Disabled') { 'Disabled' } else { 'Enabled' }
-            $cache[$full.ToLowerInvariant()] = $stateStr
-            $cache[$t.TaskName.ToLowerInvariant()] = $stateStr
+        $key = $base.OpenSubKey($sub, $false)
+        if ($null -ne $key) {
+            $res.KeyExists = $true
+            if ($ValueType -ne 'None') {
+                $pn = if ($ValueName -eq '(Default)' -or $ValueName -eq '@') { '' } else { $ValueName }
+                $sentinel = [object]::new()
+                $val = $key.GetValue($pn, $sentinel, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if (-not [object]::ReferenceEquals($val, $sentinel)) {
+                    $res.ValExists = $true
+                    $res.Value = $val
+                }
+            }
         }
-    } catch {}
+    } catch {} finally {
+        if ($null -ne $key) { $key.Dispose() }
+    }
+    return $res
+}
+
+function Get-ScheduledTasksStateCache {
+    param([string[]]$TaskPaths = @())
+    $cache = @{}
+    $svc = $null
+    try {
+        $svc = New-Object -ComObject Schedule.Service
+        $svc.Connect()
+        if ($null -eq $TaskPaths -or $TaskPaths.Count -eq 0) {
+            $cat = Get-OptimizeCatalog
+            $TaskPaths = $cat.TaskPaths
+        }
+        $folderCache = @{}
+        foreach ($tp in $TaskPaths) {
+            if ([string]::IsNullOrWhiteSpace($tp)) { continue }
+            $norm = if ($tp.StartsWith('\')) { $tp } else { '\' + $tp }
+            $dir = Split-Path -Path $norm -Parent
+            $name = Split-Path -Path $norm -Leaf
+            if ([string]::IsNullOrEmpty($dir)) { $dir = '\' }
+            try {
+                if (-not $folderCache.ContainsKey($dir)) {
+                    $folderCache[$dir] = $svc.GetFolder($dir)
+                }
+                $folder = $folderCache[$dir]
+                if ($null -ne $folder) {
+                    $task = $folder.GetTask($name)
+                    if ($null -ne $task) {
+                        $stateStr = if ($task.Enabled) { 'Enabled' } else { 'Disabled' }
+                        $cache[$norm.ToLowerInvariant()] = $stateStr
+                        $cache[$tp.ToLowerInvariant()] = $stateStr
+                    }
+                }
+            } catch {}
+        }
+    } catch {} finally {
+        if ($null -ne $svc) {
+            try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($svc) } catch {}
+        }
+    }
     return $cache
 }
 
@@ -1280,14 +1387,14 @@ function Get-OptimizeSettingState {
 
     # Special KeyedSelection live readers for Windows-supplied lists
     switch ($Setting.id) {
-        'region-time-zone'        { try { return (Get-TimeZone -ErrorAction Stop).Id } catch { return $null } }
-        'region-format'           { try { return (Get-Culture -ErrorAction Stop).Name } catch { return $null } }
-        'region-home-location'    { try { return [string](Get-WinHomeLocation -ErrorAction Stop).GeoId } catch { return $null } }
-        'region-display-language' { try { return (Get-WinUILanguageOverride -ErrorAction SilentlyContinue).Name } catch { return $null } }
-        'region-system-locale'    { try { return (Get-WinSystemLocale -ErrorAction Stop).Name } catch { return $null } }
-        'region-short-date'       { try { return (Get-ItemProperty -Path 'HKCU:\Control Panel\International' -Name 'sShortDate' -ErrorAction Stop).sShortDate } catch { return $null } }
-        'theme-wallpaper-picture' { try { return (Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'WallPaper' -ErrorAction Stop).WallPaper } catch { return '' } }
-        'theme-wallpaper-color'   { try { return (Get-ItemProperty -Path 'HKCU:\Control Panel\Colors' -Name 'Background' -ErrorAction Stop).Background } catch { return '0 0 0' } }
+        'region-time-zone'        { try { return [TimeZoneInfo]::Local.Id } catch { return $null } }
+        'region-format'           { try { return [System.Globalization.CultureInfo]::CurrentCulture.Name } catch { return $null } }
+        'region-home-location'    { $r = Get-OptimizeRegistryValueFast 'HKEY_CURRENT_USER\Control Panel\International\Geo' 'Nation' 'String'; return $(if ($r.ValExists) { [string]$r.Value } else { $null }) }
+        'region-display-language' { try { return [System.Globalization.CultureInfo]::CurrentUICulture.Name } catch { return $null } }
+        'region-system-locale'    { try { return [System.Globalization.CultureInfo]::InstalledUICulture.Name } catch { return $null } }
+        'region-short-date'       { $r = Get-OptimizeRegistryValueFast 'HKEY_CURRENT_USER\Control Panel\International' 'sShortDate' 'String'; return $(if ($r.ValExists) { [string]$r.Value } else { $null }) }
+        'theme-wallpaper-picture' { $r = Get-OptimizeRegistryValueFast 'HKEY_CURRENT_USER\Control Panel\Desktop' 'WallPaper' 'String'; return $(if ($r.ValExists) { [string]$r.Value } else { '' }) }
+        'theme-wallpaper-color'   { $r = Get-OptimizeRegistryValueFast 'HKEY_CURRENT_USER\Control Panel\Colors' 'Background' 'String'; return $(if ($r.ValExists) { [string]$r.Value } else { '0 0 0' }) }
     }
 
     $targets = @($mat.tg)
@@ -1312,7 +1419,7 @@ function Get-OptimizeSettingState {
         $key = "$($targets[0].sg.ToLowerInvariant())|$($targets[0].st.ToLowerInvariant())"
         if ($PowerCache -and $PowerCache.Values.ContainsKey($key)) {
             $rawVal = [int64]$PowerCache.Values[$key].AC
-            if ($targets[0].PSObject.Properties['u'] -and $targets[0].u -eq 'Minutes') {
+            if ((Get-OptProp $targets[0] 'u') -eq 'Minutes') {
                 return [int][Math]::Round($rawVal / 60.0)
             }
             return [int]$rawVal
@@ -1327,30 +1434,11 @@ function Get-OptimizeSettingState {
 
     if ($targets.Count -eq 0 -or $options.Count -eq 0) { return $null }
 
-    # Read all targets once
+    # Read all targets once using direct .NET Registry API
     $readings = @()
     foreach ($t in $targets) {
         if ($t.k -eq 'Registry') {
-            $psPath = ConvertTo-PSRegistryPath -RegPath $t.p
-            $keyExists = $false
-            $valExists = $false
-            $actVal = $null
-            if ($psPath) {
-                try {
-                    $keyExists = Test-Path -LiteralPath $psPath -ErrorAction SilentlyContinue
-                    if ($keyExists) {
-                        $propName = if ($t.n -eq '(Default)' -or $t.n -eq '@') { '(default)' } else { $t.n }
-                        if ($t.t -ne 'None') {
-                            $item = Get-ItemProperty -LiteralPath $psPath -Name $propName -ErrorAction SilentlyContinue
-                            if ($null -ne $item -and $null -ne $item.PSObject.Properties[$propName]) {
-                                $valExists = $true
-                                $actVal = $item.$propName
-                            }
-                        }
-                    }
-                } catch {}
-            }
-            $readings += [PSCustomObject]@{ Kind = 'Registry'; KeyExists = $keyExists; ValExists = $valExists; Value = $actVal; Type = $t.t }
+            $readings += Get-OptimizeRegistryValueFast -RegPath $t.p -ValueName $t.n -ValueType $t.t
         } elseif ($t.k -eq 'ScheduledTask') {
             $taskKey = $t.p.ToLowerInvariant()
             $st = $null
@@ -1409,9 +1497,10 @@ function Get-OptimizeDiffPlan {
     param(
         [Parameter(Mandatory = $true)][hashtable]$CurrentStates,
         [Parameter(Mandatory = $true)][hashtable]$PendingChanges,
-        [int]$Build = 0
+        [int]$Build = 0,
+        $Catalog = $null
     )
-    $cat = Get-OptimizeCatalog
+    $cat = if ($null -ne $Catalog) { $Catalog } else { Get-OptimizeCatalog }
     $plan = New-Object System.Collections.ArrayList
     foreach ($id in $PendingChanges.Keys) {
         if (-not $cat.ById.ContainsKey($id)) { continue }
@@ -1464,11 +1553,11 @@ function Invoke-OptimizeSettingApply {
         Success              = $true
         Skipped              = $false
         Error                = ''
-        NeedsExplorerRestart = ($null -ne $Matrix.PSObject.Properties['rr'] -and $Matrix.rr -eq 'explorer')
+        NeedsExplorerRestart = ((Get-OptProp $Matrix 'rr') -eq 'explorer')
         NeedsShellBroadcast  = ($Setting.f -in @('WindowsTheme', 'Explorer', 'Taskbar', 'TimeRegionLanguage', 'Sound'))
     }
 
-    if ($Setting.PSObject.Properties['a'] -and $Setting.a -eq 1 -and -not $IsAdmin) {
+    if ((Get-OptProp $Setting 'a') -eq 1 -and -not $IsAdmin) {
         $result.Success = $false
         $result.Skipped = $true
         $result.Error = 'Requires Administrator privileges'
@@ -1549,7 +1638,7 @@ function Invoke-OptimizeSettingApply {
         # Slider (PowerCfg numeric value)
         if ($Setting.c -eq 'Slider' -and $targets.Count -ge 1 -and $targets[0].k -eq 'Power') {
             $numVal = [int64]$TargetValue
-            if ($targets[0].PSObject.Properties['u'] -and $targets[0].u -eq 'Minutes') {
+            if ((Get-OptProp $targets[0] 'u') -eq 'Minutes') {
                 $numVal = $numVal * 60
             }
             $sg = $targets[0].sg; $st = $targets[0].st
@@ -1669,8 +1758,8 @@ function Invoke-OptimizeSettingApply {
         }
 
         # Execute matching codeBlocks (RegFile or PowerShell)
-        if ($null -ne $Matrix.PSObject.Properties['cb'] -and $null -ne $Matrix.cb) {
-            foreach ($cb in @($Matrix.cb)) {
+        $cbList = Get-OptProp $Matrix 'cb'; if ($null -ne $cbList) {
+            foreach ($cb in @($cbList)) {
                 $lbl = [string]$cb.l
                 $shouldRun = $false
                 if ($lbl -ieq 'On Apply' -or $Setting.c -in @('Action', 'TextBox')) {
@@ -1761,7 +1850,7 @@ function Get-OptimizePrivacyTemplateIds {
     foreach ($s in @($cat.ByFeature['Privacy'])) {
         $mat = Resolve-OptimizeSettingMatrix -Setting $s
         if ($null -eq $mat) { continue }
-        $recOpt = @($mat.op) | Where-Object { $_.PSObject.Properties['r'] -and $_.r -eq 1 } | Select-Object -First 1
+        $recOpt = @($mat.op) | Where-Object { (Get-OptProp $_ 'r') -eq 1 } | Select-Object -First 1
         if ($null -ne $recOpt -and -not $maximal.Contains($s.id)) {
             $maximal[$s.id] = [string]$recOpt.l
         }
@@ -5794,16 +5883,31 @@ $RefreshOptimizeBtn       = $Window.FindName("RefreshOptimizeBtn")
 $ApplyOptimizeBtn         = $Window.FindName("ApplyOptimizeBtn")
 $CreateRestorePointUpdateCheck   = $Window.FindName("CreateRestorePointUpdateCheck")
 
-$script:OptimizeCatalog         = Get-OptimizeCatalog
-$script:OptimizeBuildNum        = Get-WindowsBuildNumber
-$script:OptimizeSelectedCat     = 'Privacy'
-$script:OptimizeCurrentStates   = @{}
-$script:OptimizePendingChanges  = @{}
-$script:OptimizePowerCache      = $null
-$script:OptimizeStatesLoaded    = $false
-$script:OptimizeSidebarButtons  = @{}
-$script:SuppressOptimizeEvents  = $false
-$script:OptimizeDynamicLists    = @{}
+$script:OptimizeCatalog            = $null
+$script:OptimizeBuildNum           = Get-WindowsBuildNumber
+$script:OptimizeSelectedCat        = 'Privacy'
+$script:OptimizeCurrentStates      = @{}
+$script:OptimizePendingChanges     = @{}
+$script:OptimizeScannedCategories  = @{}
+$script:OptimizePowerCache         = $null
+$script:OptimizeStatesLoaded       = $false
+$script:OptimizeTabInitialized     = $false
+$script:UtilitiesTabInitialized    = $false
+$script:BackupTabInitialized       = $false
+$script:OptimizeSidebarButtons     = @{}
+$script:SuppressOptimizeEvents     = $false
+$script:OptimizeDynamicLists       = @{}
+
+function Initialize-OptimizeTab {
+    if ($script:OptimizeTabInitialized) { return }
+    $script:OptimizeTabInitialized = $true
+    if ($null -eq $script:OptimizeCatalog) {
+        $script:OptimizeCatalog = Get-OptimizeCatalog
+    }
+    Build-OptimizeSidebar
+    Render-OptimizeSettingsPanel
+    Read-OptimizeStates -Category $script:OptimizeSelectedCat
+}
 
 $script:BrushConverter = New-Object System.Windows.Media.BrushConverter
 $script:OptBrushAccent    = $Window.Resources["AccentColor"]
@@ -5873,13 +5977,13 @@ function Format-OptimizeSettingTooltip {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("$($Setting.n)")
     if ($Setting.d) { [void]$sb.AppendLine($Setting.d) }
-    if ($Setting.PSObject.Properties['w'] -and @($Setting.w).Count -gt 0) {
+    $wList = Get-OptProp $Setting 'w'; if ($null -ne $wList -and @($wList).Count -gt 0) {
         [void]$sb.AppendLine("")
-        foreach ($w in @($Setting.w)) { [void]$sb.AppendLine("[WARNING] $w") }
+        foreach ($w in @($wList)) { [void]$sb.AppendLine("[WARNING] $w") }
     }
     if ($null -ne $Matrix) {
-        $recOpt = @($Matrix.op) | Where-Object { $_.PSObject.Properties['r'] -and $_.r -eq 1 } | Select-Object -First 1
-        $defOpt = @($Matrix.op) | Where-Object { $_.PSObject.Properties['d'] -and $_.d -eq 1 } | Select-Object -First 1
+        $recOpt = @($Matrix.op) | Where-Object { (Get-OptProp $_ 'r') -eq 1 } | Select-Object -First 1
+        $defOpt = @($Matrix.op) | Where-Object { (Get-OptProp $_ 'd') -eq 1 } | Select-Object -First 1
         if ($recOpt -or $defOpt) {
             [void]$sb.AppendLine("")
             if ($recOpt) { [void]$sb.AppendLine("Winhance Recommended: $($recOpt.l)") }
@@ -5897,7 +6001,7 @@ function Format-OptimizeSettingTooltip {
             }
             if ($tgs.Count -gt 5) { [void]$sb.AppendLine("  ... (+$($tgs.Count - 5) more)") }
         }
-        if ($Matrix.PSObject.Properties['rr'] -and $Matrix.rr) {
+        $rrVal = Get-OptProp $Matrix 'rr'; if ($rrVal) {
             [void]$sb.AppendLine("")
             [void]$sb.AppendLine("Note: Requires $($Matrix.rr) restart to take full effect.")
         }
@@ -5997,6 +6101,9 @@ function Build-OptimizeSidebar {
             Update-OptimizeSidebarBadges
             Render-OptimizeSettingsPanel
             $OptimizeSettingsScroll.ScrollToTop()
+            if (-not $script:OptimizeScannedCategories.ContainsKey($script:OptimizeSelectedCat)) {
+                Read-OptimizeStates -Category $script:OptimizeSelectedCat
+            }
         })
         [void]$OptimizeSidebarPanel.Children.Add($btn)
         $script:OptimizeSidebarButtons[$cat.Id] = $btn
@@ -6044,10 +6151,10 @@ function Render-OptimizeSettingsPanel {
             if ($filterTag -eq 'Pending') {
                 if (-not $script:OptimizePendingChanges.ContainsKey($s.id)) { continue }
             } elseif ($filterTag -eq 'Recommended') {
-                $hasRec = $mat -and (@($mat.op) | Where-Object { $_.PSObject.Properties['r'] -and $_.r -eq 1 }).Count -gt 0
+                $hasRec = $mat -and (@($mat.op) | Where-Object { (Get-OptProp $_ 'r') -eq 1 }).Count -gt 0
                 if (-not $hasRec) { continue }
             } elseif ($filterTag -eq 'DiffDefault') {
-                $defOpt = if ($mat) { @($mat.op) | Where-Object { $_.PSObject.Properties['d'] -and $_.d -eq 1 } | Select-Object -First 1 } else { $null }
+                $defOpt = if ($mat) { @($mat.op) | Where-Object { (Get-OptProp $_ 'd') -eq 1 } | Select-Object -First 1 } else { $null }
                 $curVal = if ($script:OptimizeCurrentStates.ContainsKey($s.id)) { $script:OptimizeCurrentStates[$s.id] } else { $null }
                 if ($null -eq $defOpt -or $null -eq $curVal -or "$curVal" -eq "$($defOpt.l)") { continue }
             }
@@ -6091,7 +6198,7 @@ function Render-OptimizeSettingsPanel {
                 $isPending = $script:OptimizePendingChanges.ContainsKey($s.id)
                 $curVal = if ($script:OptimizeCurrentStates.ContainsKey($s.id)) { $script:OptimizeCurrentStates[$s.id] } else { $null }
                 $effVal = if ($isPending) { $script:OptimizePendingChanges[$s.id] } else { $curVal }
-                $needsAdmin = ($s.PSObject.Properties['a'] -and $s.a -eq 1)
+                $needsAdmin = ((Get-OptProp $s 'a') -eq 1)
                 $isLocked = ($needsAdmin -and -not $isActualAdmin)
 
                 $rowBorder = New-Object System.Windows.Controls.Border
@@ -6167,7 +6274,7 @@ function Render-OptimizeSettingsPanel {
                     $bAdm.VerticalAlignment = 'Center'
                     [void]$titleRow.Children.Add($bAdm)
                 }
-                if ($s.PSObject.Properties['w'] -and @($s.w).Count -gt 0) {
+                $sWarn = Get-OptProp $s 'w'; if ($null -ne $sWarn -and @($sWarn).Count -gt 0) {
                     $bWarn = New-Object System.Windows.Controls.TextBlock
                     $bWarn.Text = "  [!]"
                     $bWarn.Foreground = $script:OptBrushWarn
@@ -6263,8 +6370,8 @@ function Render-OptimizeSettingsPanel {
                                 foreach ($o in $opts) {
                                     $cbi = New-Object System.Windows.Controls.ComboBoxItem
                                     $disp = [string]$o.l
-                                    if ($o.PSObject.Properties['r'] -and $o.r -eq 1) { $disp += "  [Rec]" }
-                                    elseif ($o.PSObject.Properties['d'] -and $o.d -eq 1) { $disp += "  [Default]" }
+                                    if ((Get-OptProp $o 'r') -eq 1) { $disp += "  [Rec]" }
+                                    elseif ((Get-OptProp $o 'd') -eq 1) { $disp += "  [Default]" }
                                     $cbi.Content = $disp
                                     $cbi.Tag = [string]$o.l
                                     [void]$cb.Items.Add($cbi)
@@ -6297,7 +6404,7 @@ function Render-OptimizeSettingsPanel {
                         }
                     }
                     'Slider' {
-                        $unit = if ($mat -and @($mat.tg).Count -gt 0 -and $mat.tg[0].PSObject.Properties['u']) { [string]$mat.tg[0].u } else { '' }
+                        $unit = if ($mat -and @($mat.tg).Count -gt 0) { [string](Get-OptProp $mat.tg[0] 'u') } else { '' }
                         $maxVal = if ($unit -eq '%') { 100 } elseif ($unit -eq 'Minutes') { 180 } elseif ($unit -eq 'Milliseconds') { 5000 } else { 100 }
                         $curNum = 0
                         if ($null -ne $effVal) { try { $curNum = [int]$effVal } catch {} }
@@ -6420,10 +6527,10 @@ $BtnOptWinhanceRec.Add_Click({
     $staged = 0
     foreach ($s in $catItems) {
         if (-not (Test-OptimizeSettingAvailable -Setting $s -Build $script:OptimizeBuildNum)) { continue }
-        if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+        if ((Get-OptProp $s 'a') -eq 1 -and -not $isActualAdmin) { continue }
         $mat = Resolve-OptimizeSettingMatrix -Setting $s -Build $script:OptimizeBuildNum
         if ($null -eq $mat) { continue }
-        $recOpt = @($mat.op) | Where-Object { $_.PSObject.Properties['r'] -and $_.r -eq 1 } | Select-Object -First 1
+        $recOpt = @($mat.op) | Where-Object { (Get-OptProp $_ 'r') -eq 1 } | Select-Object -First 1
         if ($null -ne $recOpt) {
             Set-OptimizePendingValue -SettingId $s.id -Value ([string]$recOpt.l)
             $staged++
@@ -6438,10 +6545,10 @@ $BtnOptResetCat.Add_Click({
     $staged = 0
     foreach ($s in $catItems) {
         if (-not (Test-OptimizeSettingAvailable -Setting $s -Build $script:OptimizeBuildNum)) { continue }
-        if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+        if ((Get-OptProp $s 'a') -eq 1 -and -not $isActualAdmin) { continue }
         $mat = Resolve-OptimizeSettingMatrix -Setting $s -Build $script:OptimizeBuildNum
         if ($null -eq $mat) { continue }
-        $defOpt = @($mat.op) | Where-Object { $_.PSObject.Properties['d'] -and $_.d -eq 1 } | Select-Object -First 1
+        $defOpt = @($mat.op) | Where-Object { (Get-OptProp $_ 'd') -eq 1 } | Select-Object -First 1
         if ($null -ne $defOpt) {
             Set-OptimizePendingValue -SettingId $s.id -Value ([string]$defOpt.l)
             $staged++
@@ -6457,7 +6564,7 @@ $BtnPrivacyMinimal.Add_Click({
     foreach ($k in $tpl.Keys) {
         if ($script:OptimizeCatalog.ById.ContainsKey($k)) {
             $s = $script:OptimizeCatalog.ById[$k]
-            if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+            if ((Get-OptProp $s 'a') -eq 1 -and -not $isActualAdmin) { continue }
             Set-OptimizePendingValue -SettingId $k -Value $tpl[$k]
         }
     }
@@ -6472,7 +6579,7 @@ $BtnPrivacyStandard.Add_Click({
     foreach ($k in $tpl.Keys) {
         if ($script:OptimizeCatalog.ById.ContainsKey($k)) {
             $s = $script:OptimizeCatalog.ById[$k]
-            if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+            if ((Get-OptProp $s 'a') -eq 1 -and -not $isActualAdmin) { continue }
             Set-OptimizePendingValue -SettingId $k -Value $tpl[$k]
         }
     }
@@ -6495,7 +6602,7 @@ $BtnPrivacyMaximal.Add_Click({
         foreach ($k in $tpl.Keys) {
             if ($script:OptimizeCatalog.ById.ContainsKey($k)) {
                 $s = $script:OptimizeCatalog.ById[$k]
-                if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+                if ((Get-OptProp $s 'a') -eq 1 -and -not $isActualAdmin) { continue }
                 Set-OptimizePendingValue -SettingId $k -Value $tpl[$k]
             }
         }
@@ -6542,7 +6649,7 @@ $BtnOptImport.Add_Click({
             foreach ($prop in $settingsObj.PSObject.Properties) {
                 if ($script:OptimizeCatalog.ById.ContainsKey($prop.Name)) {
                     $s = $script:OptimizeCatalog.ById[$prop.Name]
-                    if ($s.PSObject.Properties['a'] -and $s.a -eq 1 -and -not $isActualAdmin) { continue }
+                    if ((Get-OptProp $s 'a') -eq 1 -and -not $isActualAdmin) { continue }
                     Set-OptimizePendingValue -SettingId $prop.Name -Value $prop.Value
                     $imported++
                 }
@@ -6569,9 +6676,7 @@ $BtnOptRestartExplorer.Add_Click({
     }
 })
 
-# Build sidebar immediately
-Build-OptimizeSidebar
-Render-OptimizeSettingsPanel
+# Optimize sidebar & settings are lazily initialized on first visit to the Optimize tab (Initialize-OptimizeTab)
 
 # --- Apply Admin Status to UI ---
 if ($isActualAdmin) {
@@ -6630,11 +6735,9 @@ if ($isActualAdmin) {
     
     # Standard user: HKCU customizations remain enabled; HKLM/System settings are locked individually
     $OptimizeAdminWarning.Visibility = 'Visible'
-    Render-OptimizeSettingsPanel
 }
 
-# Reflect the current Hibernate / Fast Startup state (also sets the hypervisor warning)
-Update-PowerToggles
+# Hibernate / Fast Startup toggles are lazily updated on first visit to the Utilities tab
 
 # --- Apply Winget Missing Status to UI ---
 if ($script:WingetMissing) {
@@ -6787,7 +6890,7 @@ $syncHash.IsOnline = $null
 $syncHash.StopPoller = $false
 
 function New-WorkerRunspacePool {
-    param([int]$MaxRunspaces = 8)
+    param([int]$MaxRunspaces = 4)
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     $sharedFunctions = @(
         'Format-WingetLogLine',
@@ -6795,24 +6898,22 @@ function New-WorkerRunspacePool {
         'ConvertFrom-ChocoOutput',
         'ConvertFrom-ChocoOutdated',
         'Split-CommandLine',
+        'Get-OptProp',
         'Get-OptimizeCategoryDefinitions',
         'Get-WindowsBuildNumber',
-        'Get-OptimizeCatalogRawB64',
-        'Get-OptimizeCatalog',
-        'Get-OptimizeRegistryMap',
         'Test-OptimizeSettingAvailable',
         'Resolve-OptimizeSettingMatrix',
         'ConvertTo-PSRegistryPath',
         'Parse-OptimizeCellSpec',
         'ConvertFrom-OptimizeHexBytes',
         'Compare-OptimizeRegistryValue',
+        'Get-OptimizeRegistryValueFast',
         'Get-ActivePowerSettingsCache',
         'Get-ScheduledTasksStateCache',
         'Get-OptimizeSettingState',
         'Get-OptimizeDiffPlan',
         'Send-ShellSettingChange',
         'Invoke-OptimizeSettingApply',
-        'Get-OptimizePrivacyTemplateIds',
         'Get-JobConflictGroup',
         'Test-CanStartJob',
         'Get-WinBackupDefaultConfig',
@@ -6876,7 +6977,7 @@ function New-WorkerRunspacePool {
     return $pool
 }
 
-$script:runspacePool = New-WorkerRunspacePool -MaxRunspaces 8
+$script:runspacePool = New-WorkerRunspacePool -MaxRunspaces 4
 $script:ActiveJobs = [System.Collections.Generic.List[object]]::new()
 $script:NextJobId = 1
 $script:AllInstalledApps = $null
@@ -7725,16 +7826,20 @@ $bgJobBlock = {
                 $Hash.Result = "Success"
             }
             'ScanOptimizeStates' {
-                $cat = Get-OptimizeCatalog
+                $payload = $Query
+                $cat = $payload.Catalog
+                $targetCat = if ($payload.Category) { [string]$payload.Category } else { 'All' }
                 $build = Get-WindowsBuildNumber
-                $powerCache = Get-ActivePowerSettingsCache
-                $taskCache = Get-ScheduledTasksStateCache
+                $powerCache = if ($targetCat -in @('All', 'Power')) { Get-ActivePowerSettingsCache } else { $null }
+                $taskCache  = if ($targetCat -in @('All', 'GamingPerformance')) { Get-ScheduledTasksStateCache -TaskPaths $cat.TaskPaths } else { $null }
+                $itemsToScan = if ($targetCat -eq 'All') { $cat.Settings } elseif ($cat.ByFeature.ContainsKey($targetCat)) { @($cat.ByFeature[$targetCat]) } else { @() }
                 $states = @{}
-                foreach ($s in $cat.Settings) {
+                foreach ($s in $itemsToScan) {
                     if (-not (Test-OptimizeSettingAvailable -Setting $s -Build $build)) { continue }
                     $states[$s.id] = Get-OptimizeSettingState -Setting $s -Build $build -PowerCache $powerCache -TaskCache $taskCache
                 }
                 $Hash.Result = [PSCustomObject]@{
+                    Category   = $targetCat
                     States     = $states
                     PowerCache = $powerCache
                     Build      = $build
@@ -7753,7 +7858,7 @@ $bgJobBlock = {
                 $isAdminWorker = [bool]$payload.IsAdmin
                 $build = Get-WindowsBuildNumber
 
-                $plan = Get-OptimizeDiffPlan -CurrentStates $current -PendingChanges $pending -Build $build
+                $plan = Get-OptimizeDiffPlan -CurrentStates $current -PendingChanges $pending -Build $build -Catalog $payload.Catalog
                 if ($plan.Count -eq 0) {
                     $Hash.LogQueue.Enqueue("[i] No modified optimization settings to apply.")
                     $Hash.Result = [PSCustomObject]@{ Applied = 0; Skipped = 0; Failed = 0; NeedsExplorerRestart = $false }
@@ -8328,7 +8433,7 @@ function Start-WingetJob($Action, $Query, $Id, $StatusMsg, $IsAdmin = $false, $C
 
     if ($null -eq $script:runspacePool -or $script:runspacePool.RunspacePoolStateInfo.State -ne 'Opened') {
         try { if ($script:runspacePool) { $script:runspacePool.Close(); $script:runspacePool.Dispose() } } catch {}
-        $script:runspacePool = New-WorkerRunspacePool -MaxRunspaces 8
+        $script:runspacePool = New-WorkerRunspacePool -MaxRunspaces 4
     }
 
     $jobId = $script:NextJobId
@@ -8628,13 +8733,21 @@ $timer.Add_Tick({
                 'UtilImportODBC'   { $StatusText.Text = "ODBC Data Sources imported successfully." }
                 'ScanOptimizeStates' {
                     if ($res -and $res.States) {
-                        $script:OptimizeCurrentStates = $res.States
-                        $script:OptimizePowerCache = $res.PowerCache
+                        foreach ($k in $res.States.Keys) {
+                            $script:OptimizeCurrentStates[$k] = $res.States[$k]
+                        }
+                        if ($res.Category -eq 'All') {
+                            foreach ($c in $script:OptimizeCatalog.Categories) { $script:OptimizeScannedCategories[$c.Id] = $true }
+                        } elseif ($res.Category) {
+                            $script:OptimizeScannedCategories[$res.Category] = $true
+                        }
+                        if ($null -ne $res.PowerCache) { $script:OptimizePowerCache = $res.PowerCache }
                         $script:OptimizeStatesLoaded = $true
                         Render-OptimizeSettingsPanel
                         Update-OptimizeSidebarBadges
                         Update-OptimizeActionBar
-                        $StatusText.Text = "Optimize & Customize states scanned ($($res.States.Count) active settings detected)."
+                        $StatusText.Text = "Optimize & Customize states scanned ($($res.States.Count) setting(s) in $($res.Category))."
+                        [GC]::Collect(1, [System.GCCollectionMode]::Optimized)
                     }
                 }
                 'ApplyOptimizations' {
@@ -8647,7 +8760,7 @@ $timer.Add_Tick({
                     } else {
                         $StatusText.Text = "Optimization & Customization settings applied. Refreshing states..."
                     }
-                    Read-OptimizeStates
+                    Read-OptimizeStates -Category $script:OptimizeSelectedCat
                 }
                 'WinBackup_Run' {
                     if ($res -and $res.DryRun) {
@@ -8702,7 +8815,16 @@ $timer.Add_Tick({
 
 # --- Optimize & Customize Async State Scan & Diff Apply ---
 function Read-OptimizeStates {
-    Start-WingetJob -Action "ScanOptimizeStates" -Query $null -Id "" -StatusMsg "Scanning Optimize & Customize settings..."
+    param([string]$Category = 'All')
+    if ($null -eq $script:OptimizeCatalog) {
+        $script:OptimizeCatalog = Get-OptimizeCatalog
+    }
+    $scanPayload = [PSCustomObject]@{
+        Category = $Category
+        Catalog  = $script:OptimizeCatalog
+    }
+    $label = if ($Category -eq 'All') { "all Optimize & Customize settings" } else { "$Category settings" }
+    Start-WingetJob -Action "ScanOptimizeStates" -Query $scanPayload -Id "" -StatusMsg "Scanning $label..."
 }
 
 $DiscardOptimizeBtn.Add_Click({
@@ -8714,7 +8836,9 @@ $DiscardOptimizeBtn.Add_Click({
 })
 
 $RefreshOptimizeBtn.Add_Click({
-    Read-OptimizeStates
+    if (-not $script:OptimizeTabInitialized) { Initialize-OptimizeTab; return }
+    $catToScan = if (-not [string]::IsNullOrWhiteSpace($OptimizeSearchBox.Text)) { 'All' } else { $script:OptimizeSelectedCat }
+    Read-OptimizeStates -Category $catToScan
 })
 
 $ApplyOptimizeBtn.Add_Click({
@@ -8722,6 +8846,7 @@ $ApplyOptimizeBtn.Add_Click({
         $StatusText.Text = "No pending Optimize & Customize changes to apply."
         return
     }
+    if ($null -eq $script:OptimizeCatalog) { $script:OptimizeCatalog = Get-OptimizeCatalog }
     $pendingCopy = @{}
     foreach ($k in $script:OptimizePendingChanges.Keys) { $pendingCopy[$k] = $script:OptimizePendingChanges[$k] }
     $currentCopy = @{}
@@ -8730,6 +8855,7 @@ $ApplyOptimizeBtn.Add_Click({
         Pending = $pendingCopy
         Current = $currentCopy
         IsAdmin = [bool]$isActualAdmin
+        Catalog = $script:OptimizeCatalog
     }
     $createRestore = ($isActualAdmin -and $CreateRestorePointOptimizeCheck.IsChecked -eq $true)
     Start-WingetJob -Action "ApplyOptimizations" -Query $payload -Id "" -StatusMsg "Applying $($pendingCopy.Count) Optimize & Customize change(s)..." -CreateRestore $createRestore
@@ -10646,11 +10772,27 @@ $StartRestoreBtn.Add_Click({
 
 #endregion
 
+# --- Lazy Tab Initialization (keeps startup fast and low-RAM) ---
+$MainTabs.Add_SelectionChanged({
+    param($sender, $e)
+    if ($e.OriginalSource -ne $MainTabs) { return }
+    $sel = $MainTabs.SelectedItem
+    if ($null -eq $sel) { return }
+    $hdr = [string]$sel.Header
+    if ($hdr -eq 'Optimize' -and -not $script:OptimizeTabInitialized) {
+        Initialize-OptimizeTab
+    } elseif ($hdr -eq 'Utilities' -and -not $script:UtilitiesTabInitialized) {
+        $script:UtilitiesTabInitialized = $true
+        Update-PowerToggles
+    } elseif ($sel.Name -eq 'BackupRestoreTab' -and -not $script:BackupTabInitialized) {
+        $script:BackupTabInitialized = $true
+        Populate-BackupItemsUi
+    }
+})
+
 # --- Auto-Load Installed Apps on Startup (Non-Blocking) ---
 $Window.Add_Loaded({
     $timer.Start()
-    Read-OptimizeStates
-    Populate-BackupItemsUi
 
     # Avoid blocking the WPF UI thread on startup; reflect NIC state immediately while background poller verifies internet
     $script:IsOnline = [System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()
