@@ -1487,11 +1487,17 @@ function Get-BackupContentsSummary {
     }
 
     $appDataScopes = @()
+    $appDataItems = @()
     $appDataDir = Join-Path $BackupDir 'appdata'
     if (Test-Path -LiteralPath $appDataDir) {
         foreach ($sc in @('Roaming', 'Local', 'LocalLow')) {
-            if (Test-Path -LiteralPath (Join-Path $appDataDir $sc)) {
+            $scPath = Join-Path $appDataDir $sc
+            if (Test-Path -LiteralPath $scPath) {
                 $appDataScopes += $sc
+                $subApps = @(Get-ChildItem -LiteralPath $scPath -Directory -ErrorAction SilentlyContinue | Sort-Object -Property Name)
+                foreach ($sa in $subApps) {
+                    $appDataItems += "$sc\$($sa.Name)"
+                }
             }
         }
     }
@@ -1532,6 +1538,7 @@ function Get-BackupContentsSummary {
         UserFolders         = $userFolders
         UserDotfiles        = $userDotfiles
         AppDataScopes       = $appDataScopes
+        AppDataItems        = $appDataItems
         Browsers            = $browsers
         HasCredentials      = $hasCreds
         HasEncryptedCreds   = $hasEncCreds
@@ -1846,6 +1853,47 @@ function Get-AppDataScopePath {
     }
 }
 
+function Get-AppDataEntries {
+    [CmdletBinding()]
+    param(
+        [PSCustomObject]$Config = $null
+    )
+
+    if ($null -eq $Config) {
+        $Config = Get-WinBackupDefaultConfig
+    }
+
+    $topExcludes = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if ($Config.appDataExcludeDirs) {
+        foreach ($ex in $Config.appDataExcludeDirs) {
+            if ([string]::IsNullOrWhiteSpace($ex)) { continue }
+            $trimmed = $ex.Trim()
+            if (-not $trimmed.Contains('\') -and -not $trimmed.Contains('*')) {
+                [void]$topExcludes.Add($trimmed)
+            }
+        }
+    }
+
+    $entries = New-Object System.Collections.Generic.List[object]
+    $scopes = if ($Config.appDataScopes) { @($Config.appDataScopes) } else { @('Roaming', 'Local', 'LocalLow') }
+    foreach ($scope in $scopes) {
+        $scopePath = Get-AppDataScopePath -Scope $scope
+        if ([string]::IsNullOrWhiteSpace($scopePath) -or -not (Test-Path -LiteralPath $scopePath)) { continue }
+        $dirs = @(Get-ChildItem -LiteralPath $scopePath -Directory -ErrorAction SilentlyContinue | Sort-Object -Property Name)
+        foreach ($d in $dirs) {
+            if ($topExcludes.Contains($d.Name)) { continue }
+            $entries.Add([PSCustomObject]@{
+                Scope = $scope
+                Name  = $d.Name
+                Key   = "$scope\$($d.Name)"
+                Path  = $d.FullName
+            })
+        }
+    }
+
+    return $entries.ToArray()
+}
+
 function Expand-ScopeExclusions {
     [CmdletBinding()]
     param(
@@ -1870,6 +1918,7 @@ function Backup-AppData {
         [PSCustomObject]$Config,
 
         [string[]]$SelectedScopes = $null,
+        [string[]]$SelectedAppDataItems = $null,
         [string[]]$ExtraExcludeDirs = @(),
         [string[]]$ExtraExcludeFiles = @(),
         [switch]$DryRun,
@@ -1882,12 +1931,93 @@ function Backup-AppData {
 
     $stats = [ordered]@{
         scopesBackedUp = @()
+        appsBackedUp   = @()
         warnings       = @()
     }
 
     $allExcludeFiles = @()
     if ($Config.appDataExcludeFiles) { $allExcludeFiles += @($Config.appDataExcludeFiles) }
     if ($ExtraExcludeFiles) { $allExcludeFiles += @($ExtraExcludeFiles) }
+
+    if ($null -ne $SelectedAppDataItems) {
+        $byScope = [ordered]@{}
+        foreach ($item in $SelectedAppDataItems) {
+            if ([string]::IsNullOrWhiteSpace($item)) { continue }
+            $sepIdx = $item.IndexOf('\')
+            if ($sepIdx -le 0) { continue }
+            $sc = $item.Substring(0, $sepIdx)
+            $appName = $item.Substring($sepIdx + 1)
+            if (-not $byScope.Contains($sc)) {
+                $byScope[$sc] = New-Object System.Collections.Generic.List[string]
+            }
+            $byScope[$sc].Add($appName)
+        }
+
+        foreach ($scope in $byScope.Keys) {
+            Test-WBCancelled
+            $srcScopePath = Get-AppDataScopePath -Scope $scope
+            if (-not (Test-Path -LiteralPath $srcScopePath)) {
+                Write-WBLog "AppData scope '$scope' not found at '$srcScopePath', skipping." -Level WARN
+                continue
+            }
+
+            $scopeExcludes = Expand-ScopeExclusions -ScopeRoot $srcScopePath `
+                -ExcludeDirs $Config.appDataExcludeDirs `
+                -ExtraExcludeDirs $ExtraExcludeDirs `
+                -ScopePrefix $scope
+
+            $scopeHadSuccess = $false
+            foreach ($appName in $byScope[$scope]) {
+                Test-WBCancelled
+                $appSrc = Join-Path -Path $srcScopePath -ChildPath $appName
+                if (-not (Test-Path -LiteralPath $appSrc)) {
+                    Write-WBLog "AppData folder '$scope\$appName' not found, skipping." -Level WARN
+                    continue
+                }
+
+                $appSrcPrefix = $appSrc.TrimEnd('\') + '\'
+                $appExcludes = New-Object System.Collections.Generic.List[string]
+                foreach ($ex in $scopeExcludes) {
+                    if ([System.IO.Path]::IsPathRooted($ex)) {
+                        if ($ex.Equals($appSrc.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase) -or
+                            $ex.StartsWith($appSrcPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $appExcludes.Add($ex)
+                        }
+                    }
+                    else {
+                        $appExcludes.Add($ex)
+                    }
+                }
+
+                $targetDir = Join-Path -Path (Join-Path -Path $destRoot -ChildPath $scope) -ChildPath $appName
+                $res = Invoke-SafeRobocopy -Source $appSrc -Destination $targetDir `
+                    -ExcludeDirs $appExcludes.ToArray() `
+                    -ExcludeFiles $allExcludeFiles `
+                    -Threads $Config.robocopyThreads `
+                    -Retries $Config.robocopyRetries `
+                    -WaitSeconds $Config.robocopyWaitSeconds `
+                    -ConflictPolicy 'Overwrite' `
+                    -DryRun:$DryRun `
+                    -ShowProgress:$ShowProgress `
+                    -Activity ("$Activity - $scope\$appName")
+
+                if ($res.Success) {
+                    $stats.appsBackedUp += "$scope\$appName"
+                    $scopeHadSuccess = $true
+                }
+                else {
+                    $stats.warnings += "Robocopy exit $($res.ExitCode) for AppData\$scope\$appName (locked files are common in AppData)"
+                }
+            }
+
+            if ($scopeHadSuccess) {
+                $stats.scopesBackedUp += $scope
+            }
+        }
+
+        Write-WBLog '=== Finished AppData Backup ===' -Level OK
+        return $stats
+    }
 
     $scopesToRun = if ($null -ne $SelectedScopes) { @($SelectedScopes) } else { @($Config.appDataScopes) }
 
@@ -1938,6 +2068,7 @@ function Restore-AppData {
         [PSCustomObject]$Config,
 
         [string[]]$SelectedScopes = $null,
+        [string[]]$SelectedAppDataItems = $null,
 
         [ValidateSet('Overwrite', 'SkipExisting', 'BackupBeforeOverwrite')]
         [string]$ConflictPolicy = 'BackupBeforeOverwrite',
@@ -1952,6 +2083,37 @@ function Restore-AppData {
     $srcRoot = Join-Path -Path $BackupDir -ChildPath 'appdata'
     if (-not (Test-Path -LiteralPath $srcRoot)) {
         Write-WBLog "No appdata folder found in backup '$BackupDir', skipping." -Level WARN
+        return
+    }
+
+    if ($null -ne $SelectedAppDataItems) {
+        foreach ($item in $SelectedAppDataItems) {
+            Test-WBCancelled
+            if ([string]::IsNullOrWhiteSpace($item)) { continue }
+            $sepIdx = $item.IndexOf('\')
+            if ($sepIdx -le 0) { continue }
+            $scope = $item.Substring(0, $sepIdx)
+            $appName = $item.Substring($sepIdx + 1)
+
+            $srcApp = Join-Path -Path (Join-Path -Path $srcRoot -ChildPath $scope) -ChildPath $appName
+            if (-not (Test-Path -LiteralPath $srcApp)) { continue }
+
+            $targetScope = Get-AppDataScopePath -Scope $scope
+            $targetApp = Join-Path -Path $targetScope -ChildPath $appName
+            $preDir = if ($PreRestoreRoot) { Join-Path -Path $PreRestoreRoot -ChildPath "appdata\$scope\$appName" } else { '' }
+
+            Invoke-SafeRobocopy -Source $srcApp -Destination $targetApp `
+                -Threads $Config.robocopyThreads `
+                -Retries $Config.robocopyRetries `
+                -WaitSeconds $Config.robocopyWaitSeconds `
+                -ConflictPolicy $ConflictPolicy `
+                -PreRestoreBackupDir $preDir `
+                -DryRun:$DryRun `
+                -ShowProgress:$ShowProgress `
+                -Activity ("$Activity - $scope\$appName") | Out-Null
+        }
+
+        Write-WBLog '=== Finished AppData Restore ===' -Level OK
         return
     }
 
@@ -4112,10 +4274,22 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                             <StackPanel>
                                                 <DockPanel>
                                                     <CheckBox Name="ChkBackupAppData" Content="AppData (Roaming, Local, LocalLow)" IsChecked="True" FontWeight="SemiBold" Foreground="{StaticResource TextForeground}" VerticalAlignment="Center"/>
-                                                    <TextBlock Text="Smart exclusions for caches, temp files, dumps, and browser profiles" Foreground="#999999" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                                    <TextBlock Name="BackupAppDataCountText" Text="Detecting AppData folders..." Foreground="#999999" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                                                 </DockPanel>
-                                                <Expander Header="Choose AppData Scopes" IsExpanded="False" Margin="18,6,0,0" Foreground="#CCCCCC">
-                                                    <WrapPanel Name="BackupAppDataScopesPanel" Margin="6,6,0,2"/>
+                                                <Expander Header="Choose Detected AppData Folders (All Selected by Default)" IsExpanded="False" Margin="18,6,0,0" Foreground="#CCCCCC">
+                                                    <StackPanel Margin="6,6,0,2">
+                                                        <DockPanel Margin="0,0,0,6">
+                                                            <TextBlock Text="Filter:" VerticalAlignment="Center" Foreground="#AAAAAA" FontSize="11" Margin="0,0,6,0" DockPanel.Dock="Left"/>
+                                                            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" Margin="8,0,0,0">
+                                                                <Button Name="BackupAppDataAllBtn" Content="All" Padding="8,2" FontSize="11" Margin="0,0,4,0"/>
+                                                                <Button Name="BackupAppDataNoneBtn" Content="None" Padding="8,2" FontSize="11"/>
+                                                            </StackPanel>
+                                                            <TextBox Name="BackupAppDataFilterBox" Padding="5,2" FontSize="11" ToolTip="Type to filter detected AppData folders by name."/>
+                                                        </DockPanel>
+                                                        <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto" Padding="0,0,4,0">
+                                                            <StackPanel Name="BackupAppDataScopesPanel"/>
+                                                        </ScrollViewer>
+                                                    </StackPanel>
                                                 </Expander>
                                             </StackPanel>
                                         </Border>
@@ -4683,6 +4857,10 @@ $ChkBackupUserData = $Window.FindName("ChkBackupUserData")
 $BackupUserFoldersPanel = $Window.FindName("BackupUserFoldersPanel")
 $BackupUserDotfilesPanel = $Window.FindName("BackupUserDotfilesPanel")
 $ChkBackupAppData = $Window.FindName("ChkBackupAppData")
+$BackupAppDataCountText = $Window.FindName("BackupAppDataCountText")
+$BackupAppDataFilterBox = $Window.FindName("BackupAppDataFilterBox")
+$BackupAppDataAllBtn = $Window.FindName("BackupAppDataAllBtn")
+$BackupAppDataNoneBtn = $Window.FindName("BackupAppDataNoneBtn")
 $BackupAppDataScopesPanel = $Window.FindName("BackupAppDataScopesPanel")
 $ChkBackupBrowserData = $Window.FindName("ChkBackupBrowserData")
 $BackupBrowsersPanel = $Window.FindName("BackupBrowsersPanel")
@@ -4810,6 +4988,7 @@ function New-WorkerRunspace {
         'Backup-UserData',
         'Restore-UserData',
         'Get-AppDataScopePath',
+        'Get-AppDataEntries',
         'Expand-ScopeExclusions',
         'Backup-AppData',
         'Restore-AppData',
@@ -5768,6 +5947,7 @@ $bgJobBlock = {
                             'AppData' {
                                 $results['AppData'] = Backup-AppData -BackupDir $backupDir -Config $cfg `
                                     -SelectedScopes $payload.SelectedAppDataScopes `
+                                    -SelectedAppDataItems $payload.SelectedAppDataItems `
                                     -ExtraExcludeDirs $payload.ExtraExcludeDirs `
                                     -ExtraExcludeFiles $payload.ExtraExcludeFiles `
                                     -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
@@ -5876,6 +6056,7 @@ $bgJobBlock = {
                             'AppData' {
                                 Restore-AppData -BackupDir $targetDir -Config $cfg `
                                     -SelectedScopes $payload.SelectedAppDataScopes `
+                                    -SelectedAppDataItems $payload.SelectedAppDataItems `
                                     -ConflictPolicy $policy -PreRestoreRoot $preRestoreRoot `
                                     -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
                             }
@@ -6998,10 +7179,11 @@ function Set-OfflineMode {
 
 #region Backup & Restore UI Logic
 
-$script:BackupFolderCheckboxes  = @()
-$script:BackupDotfileCheckboxes = @()
-$script:BackupAppDataCheckboxes = @()
-$script:BackupBrowserCheckboxes = @()
+$script:BackupFolderCheckboxes       = @()
+$script:BackupDotfileCheckboxes      = @()
+$script:BackupAppDataCheckboxes      = @()
+$script:BackupAppDataScopeCheckboxes = @{}
+$script:BackupBrowserCheckboxes      = @()
 $script:SyncingBackupChecks     = $false
 $script:CurrentRestoreSummary   = $null
 $script:RestoreControlMap       = $null
@@ -7256,24 +7438,82 @@ function Populate-BackupItemsUi {
         $script:BackupDotfileCheckboxes += $cb
     }
 
-    # 3. AppData Scopes
+    # 3. AppData Detected Apps (grouped by Roaming, Local, LocalLow — all selected by default)
     $BackupAppDataScopesPanel.Children.Clear()
     $script:BackupAppDataCheckboxes = @()
+    $script:BackupAppDataScopeCheckboxes = @{}
+    $detectedAppData = @(Get-AppDataEntries -Config $cfg)
+
+    function Update-BackupAppDataSummary {
+        $total = $script:BackupAppDataCheckboxes.Count
+        $checked = @($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count
+        $BackupAppDataCountText.Text = "$checked / $total app folder(s) selected (excludes caches/temp/browser profiles)"
+    }
+
     foreach ($scope in $cfg.appDataScopes) {
-        $scopePath = Get-AppDataScopePath -Scope $scope
-        $exists = Test-Path -LiteralPath $scopePath
-        $cb = New-WBSubCheckBox -Label $scope -TagValue $scope -Checked $exists -Available $exists -ToolTipText $scopePath
-        $cb.Add_Click({
+        $scopeEntries = @($detectedAppData | Where-Object { $_.Scope -eq $scope })
+        if ($scopeEntries.Count -eq 0) { continue }
+
+        $scopeContainer = New-Object System.Windows.Controls.StackPanel
+        $scopeContainer.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
+
+        $scopeCb = New-Object System.Windows.Controls.CheckBox
+        $scopeCb.Content = "$scope ($($scopeEntries.Count) folders)"
+        $scopeCb.Tag = $scope
+        $scopeCb.IsChecked = $true
+        $scopeCb.FontWeight = 'SemiBold'
+        $scopeCb.FontSize = 11
+        $scopeCb.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#9CDCFE'))
+        $scopeCb.Margin = New-Object System.Windows.Thickness(0, 0, 0, 4)
+        $scopeContainer.Children.Add($scopeCb) | Out-Null
+        $script:BackupAppDataScopeCheckboxes[$scope] = $scopeCb
+
+        $wp = New-Object System.Windows.Controls.WrapPanel
+        $wp.Margin = New-Object System.Windows.Thickness(16, 0, 0, 0)
+
+        $scopeItemCbs = @()
+        foreach ($entry in $scopeEntries) {
+            $cb = New-WBSubCheckBox -Label $entry.Name -TagValue $entry.Key -Checked $true -Available $true -ToolTipText $entry.Path
+            $wp.Children.Add($cb) | Out-Null
+            $script:BackupAppDataCheckboxes += $cb
+            $scopeItemCbs += $cb
+        }
+
+        $scopeCb.Add_Click({
             if ($script:SyncingBackupChecks) { return }
             $script:SyncingBackupChecks = $true
             try {
-                $anyChecked = (@($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
-                $ChkBackupAppData.IsChecked = $anyChecked
+                $st = ($scopeCb.IsChecked -eq $true)
+                foreach ($itemCb in $scopeItemCbs) {
+                    if ($itemCb.Visibility -eq 'Visible') { $itemCb.IsChecked = $st }
+                }
+                $anyAll = (@($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+                $ChkBackupAppData.IsChecked = $anyAll
+                Update-BackupAppDataSummary
             } finally { $script:SyncingBackupChecks = $false }
-        })
-        $BackupAppDataScopesPanel.Children.Add($cb) | Out-Null
-        $script:BackupAppDataCheckboxes += $cb
+        }.GetNewClosure())
+
+        foreach ($itemCb in $scopeItemCbs) {
+            $itemCb.Add_Click({
+                if ($script:SyncingBackupChecks) { return }
+                $script:SyncingBackupChecks = $true
+                try {
+                    $anyInScope = (@($scopeItemCbs | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+                    $scopeCb.IsChecked = $anyInScope
+                    $anyAll = (@($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+                    $ChkBackupAppData.IsChecked = $anyAll
+                    Update-BackupAppDataSummary
+                } finally { $script:SyncingBackupChecks = $false }
+            }.GetNewClosure())
+        }
+
+        $scopeContainer.Children.Add($wp) | Out-Null
+        $BackupAppDataScopesPanel.Children.Add($scopeContainer) | Out-Null
     }
+    if ($script:BackupAppDataCheckboxes.Count -eq 0) {
+        $ChkBackupAppData.IsChecked = $false
+    }
+    Update-BackupAppDataSummary
 
     # 4. Detected Browsers
     $BackupBrowsersPanel.Children.Clear()
@@ -7318,9 +7558,59 @@ $ChkBackupAppData.Add_Click({
     $script:SyncingBackupChecks = $true
     try {
         $state = ($ChkBackupAppData.IsChecked -eq $true)
+        foreach ($scb in $script:BackupAppDataScopeCheckboxes.Values) { $scb.IsChecked = $state }
         foreach ($cb in $script:BackupAppDataCheckboxes) {
             if ($cb.IsEnabled) { $cb.IsChecked = $state }
         }
+        $total = $script:BackupAppDataCheckboxes.Count
+        $checked = @($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count
+        $BackupAppDataCountText.Text = "$checked / $total app folder(s) selected (excludes caches/temp/browser profiles)"
+    } finally { $script:SyncingBackupChecks = $false }
+})
+
+$BackupAppDataFilterBox.Add_TextChanged({
+    $q = $BackupAppDataFilterBox.Text.Trim()
+    foreach ($cb in $script:BackupAppDataCheckboxes) {
+        if ([string]::IsNullOrWhiteSpace($q)) {
+            $cb.Visibility = 'Visible'
+        }
+        else {
+            $cb.Visibility = if (([string]$cb.Tag).IndexOf($q, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { 'Visible' } else { 'Collapsed' }
+        }
+    }
+})
+
+$BackupAppDataAllBtn.Add_Click({
+    $script:SyncingBackupChecks = $true
+    try {
+        foreach ($cb in $script:BackupAppDataCheckboxes) {
+            if ($cb.Visibility -eq 'Visible' -and $cb.IsEnabled) { $cb.IsChecked = $true }
+        }
+        foreach ($sc in $script:BackupAppDataScopeCheckboxes.Keys) {
+            $any = (@($script:BackupAppDataCheckboxes | Where-Object { ([string]$_.Tag).StartsWith("$sc\") -and $_.IsChecked -eq $true }).Count -gt 0)
+            $script:BackupAppDataScopeCheckboxes[$sc].IsChecked = $any
+        }
+        $ChkBackupAppData.IsChecked = (@($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+        $total = $script:BackupAppDataCheckboxes.Count
+        $checked = @($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count
+        $BackupAppDataCountText.Text = "$checked / $total app folder(s) selected (excludes caches/temp/browser profiles)"
+    } finally { $script:SyncingBackupChecks = $false }
+})
+
+$BackupAppDataNoneBtn.Add_Click({
+    $script:SyncingBackupChecks = $true
+    try {
+        foreach ($cb in $script:BackupAppDataCheckboxes) {
+            if ($cb.Visibility -eq 'Visible') { $cb.IsChecked = $false }
+        }
+        foreach ($sc in $script:BackupAppDataScopeCheckboxes.Keys) {
+            $any = (@($script:BackupAppDataCheckboxes | Where-Object { ([string]$_.Tag).StartsWith("$sc\") -and $_.IsChecked -eq $true }).Count -gt 0)
+            $script:BackupAppDataScopeCheckboxes[$sc].IsChecked = $any
+        }
+        $ChkBackupAppData.IsChecked = (@($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+        $total = $script:BackupAppDataCheckboxes.Count
+        $checked = @($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count
+        $BackupAppDataCountText.Text = "$checked / $total app folder(s) selected (excludes caches/temp/browser profiles)"
     } finally { $script:SyncingBackupChecks = $false }
 })
 
@@ -7355,9 +7645,13 @@ $BackupSelectAllBtn.Add_Click({
         $ChkBackupCredentials.IsChecked = $true
         $ChkBackupWifiProfiles.IsChecked = $true
         $ChkBackupInstalledApps.IsChecked = $true
+        foreach ($scb in $script:BackupAppDataScopeCheckboxes.Values) { $scb.IsChecked = $true }
         foreach ($cb in ($script:BackupFolderCheckboxes + $script:BackupDotfileCheckboxes + $script:BackupAppDataCheckboxes + $script:BackupBrowserCheckboxes)) {
             if ($cb.IsEnabled) { $cb.IsChecked = $true }
         }
+        $total = $script:BackupAppDataCheckboxes.Count
+        $checked = @($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count
+        $BackupAppDataCountText.Text = "$checked / $total app folder(s) selected (excludes caches/temp/browser profiles)"
     } finally { $script:SyncingBackupChecks = $false }
 })
 
@@ -7370,9 +7664,12 @@ $BackupSelectNoneBtn.Add_Click({
         $ChkBackupCredentials.IsChecked = $false
         $ChkBackupWifiProfiles.IsChecked = $false
         $ChkBackupInstalledApps.IsChecked = $false
+        foreach ($scb in $script:BackupAppDataScopeCheckboxes.Values) { $scb.IsChecked = $false }
         foreach ($cb in ($script:BackupFolderCheckboxes + $script:BackupDotfileCheckboxes + $script:BackupAppDataCheckboxes + $script:BackupBrowserCheckboxes)) {
             $cb.IsChecked = $false
         }
+        $total = $script:BackupAppDataCheckboxes.Count
+        $BackupAppDataCountText.Text = "0 / $total app folder(s) selected (excludes caches/temp/browser profiles)"
     } finally { $script:SyncingBackupChecks = $false }
 })
 
@@ -7389,13 +7686,13 @@ $StartBackupBtn.Add_Click({
     }
 
     $selectedCategories = New-Object System.Collections.Generic.List[string]
-    $selFolders  = @($script:BackupFolderCheckboxes  | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
-    $selDotfiles = @($script:BackupDotfileCheckboxes | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
-    $selScopes   = @($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
-    $selBrowsers = @($script:BackupBrowserCheckboxes | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selFolders      = @($script:BackupFolderCheckboxes  | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selDotfiles     = @($script:BackupDotfileCheckboxes | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selAppDataItems = @($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selBrowsers     = @($script:BackupBrowserCheckboxes | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
 
     if (($ChkBackupUserData.IsChecked -eq $true) -and ($selFolders.Count -gt 0 -or $selDotfiles.Count -gt 0)) { $selectedCategories.Add('UserData') }
-    if (($ChkBackupAppData.IsChecked -eq $true) -and ($selScopes.Count -gt 0)) { $selectedCategories.Add('AppData') }
+    if (($ChkBackupAppData.IsChecked -eq $true) -and ($selAppDataItems.Count -gt 0)) { $selectedCategories.Add('AppData') }
     if (($ChkBackupBrowserData.IsChecked -eq $true) -and ($selBrowsers.Count -gt 0)) { $selectedCategories.Add('BrowserData') }
     if ($ChkBackupCredentials.IsChecked -eq $true) { $selectedCategories.Add('Credentials') }
     if ($ChkBackupWifiProfiles.IsChecked -eq $true) { $selectedCategories.Add('WifiProfiles') }
@@ -7430,7 +7727,8 @@ $StartBackupBtn.Add_Click({
         Categories            = $selectedCategories.ToArray()
         SelectedFolders       = $selFolders
         SelectedDotfiles      = $selDotfiles
-        SelectedAppDataScopes = $selScopes
+        SelectedAppDataScopes = $null
+        SelectedAppDataItems  = $selAppDataItems
         SelectedBrowsers      = $selBrowsers
         ExcludeSteamGames     = ($ChkBackupExcludeSteamGames.IsChecked -eq $true)
         ExtraExcludeDirs      = (Split-ExclusionInput -Text $BackupExcludeDirsBox.Text)
@@ -7539,7 +7837,16 @@ function Build-RestoreCategoryCard {
             $expBody.Children.Add($wp2) | Out-Null
         }
 
-        $exp.Content = $expBody
+        if ($SubItems.Count -gt 20) {
+            $sv = New-Object System.Windows.Controls.ScrollViewer
+            $sv.MaxHeight = 220
+            $sv.VerticalScrollBarVisibility = 'Auto'
+            $sv.Content = $expBody
+            $exp.Content = $sv
+        }
+        else {
+            $exp.Content = $expBody
+        }
         $sp.Children.Add($exp) | Out-Null
 
         # Sync master <-> sub-item checkboxes
@@ -7572,6 +7879,236 @@ function Build-RestoreCategoryCard {
         MasterCheck = $masterCb
         SubChecks1  = $subList1
         SubChecks2  = $subList2
+    }
+}
+
+function Build-RestoreAppDataCard {
+    param(
+        [string[]]$AppDataItems,
+        [string[]]$AppDataScopes
+    )
+
+    $card = New-Object System.Windows.Controls.Border
+    $card.Background = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#2D2D30'))
+    $card.BorderBrush = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#3F3F46'))
+    $card.BorderThickness = New-Object System.Windows.Thickness(1)
+    $card.CornerRadius = New-Object System.Windows.CornerRadius(4)
+    $card.Padding = New-Object System.Windows.Thickness(10, 8, 10, 8)
+    $card.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
+
+    $sp = New-Object System.Windows.Controls.StackPanel
+
+    $headerDock = New-Object System.Windows.Controls.DockPanel
+    $masterCb = New-Object System.Windows.Controls.CheckBox
+    $masterCb.Content = 'AppData (Roaming, Local, LocalLow)'
+    $masterCb.Tag = 'AppData'
+    $masterCb.IsChecked = $true
+    $masterCb.FontWeight = 'SemiBold'
+    $masterCb.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#D4D4D4'))
+    $masterCb.VerticalAlignment = 'Center'
+
+    $countTxt = New-Object System.Windows.Controls.TextBlock
+    $countTxt.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#999999'))
+    $countTxt.FontSize = 11
+    $countTxt.HorizontalAlignment = 'Right'
+    $countTxt.VerticalAlignment = 'Center'
+
+    $headerDock.Children.Add($masterCb) | Out-Null
+    $headerDock.Children.Add($countTxt) | Out-Null
+    $sp.Children.Add($headerDock) | Out-Null
+
+    $exp = New-Object System.Windows.Controls.Expander
+    $exp.Header = 'Choose AppData Folders to Restore (All Selected by Default)'
+    $exp.IsExpanded = $false
+    $exp.Margin = New-Object System.Windows.Thickness(18, 6, 0, 0)
+    $exp.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#CCCCCC'))
+
+    $expOuter = New-Object System.Windows.Controls.StackPanel
+    $expOuter.Margin = New-Object System.Windows.Thickness(6, 6, 0, 2)
+
+    # Filter + All / None bar
+    $filterDock = New-Object System.Windows.Controls.DockPanel
+    $filterDock.Margin = New-Object System.Windows.Thickness(0, 0, 0, 6)
+
+    $filterLbl = New-Object System.Windows.Controls.TextBlock
+    $filterLbl.Text = 'Filter:'
+    $filterLbl.VerticalAlignment = 'Center'
+    $filterLbl.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#AAAAAA'))
+    $filterLbl.FontSize = 11
+    $filterLbl.Margin = New-Object System.Windows.Thickness(0, 0, 6, 0)
+    [System.Windows.Controls.DockPanel]::SetDock($filterLbl, 'Left')
+
+    $btnPanel = New-Object System.Windows.Controls.StackPanel
+    $btnPanel.Orientation = 'Horizontal'
+    $btnPanel.Margin = New-Object System.Windows.Thickness(8, 0, 0, 0)
+    [System.Windows.Controls.DockPanel]::SetDock($btnPanel, 'Right')
+
+    $allBtn = New-Object System.Windows.Controls.Button
+    $allBtn.Content = 'All'
+    $allBtn.Padding = New-Object System.Windows.Thickness(8, 2, 8, 2)
+    $allBtn.FontSize = 11
+    $allBtn.Margin = New-Object System.Windows.Thickness(0, 0, 4, 0)
+
+    $noneBtn = New-Object System.Windows.Controls.Button
+    $noneBtn.Content = 'None'
+    $noneBtn.Padding = New-Object System.Windows.Thickness(8, 2, 8, 2)
+    $noneBtn.FontSize = 11
+
+    $btnPanel.Children.Add($allBtn) | Out-Null
+    $btnPanel.Children.Add($noneBtn) | Out-Null
+
+    $filterBox = New-Object System.Windows.Controls.TextBox
+    $filterBox.Padding = New-Object System.Windows.Thickness(5, 2, 5, 2)
+    $filterBox.FontSize = 11
+    $filterBox.ToolTip = 'Type to filter backed-up AppData folders by name.'
+
+    $filterDock.Children.Add($filterLbl) | Out-Null
+    $filterDock.Children.Add($btnPanel) | Out-Null
+    $filterDock.Children.Add($filterBox) | Out-Null
+    $expOuter.Children.Add($filterDock) | Out-Null
+
+    $sv = New-Object System.Windows.Controls.ScrollViewer
+    $sv.MaxHeight = 240
+    $sv.VerticalScrollBarVisibility = 'Auto'
+    $sv.Padding = New-Object System.Windows.Thickness(0, 0, 4, 0)
+
+    $scopesStack = New-Object System.Windows.Controls.StackPanel
+
+    $allItemCbs = New-Object System.Collections.Generic.List[object]
+    $scopeCbsMap = @{}
+
+    $updateCount = {
+        $tot = $allItemCbs.Count
+        $chk = @($allItemCbs | Where-Object { $_.IsChecked -eq $true }).Count
+        $countTxt.Text = "$chk / $tot app folder(s) selected"
+    }.GetNewClosure()
+
+    foreach ($scope in $AppDataScopes) {
+        $prefix = "$scope\"
+        $scopeItems = @($AppDataItems | Where-Object { $_.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) })
+        if ($scopeItems.Count -eq 0) { continue }
+
+        $scPanel = New-Object System.Windows.Controls.StackPanel
+        $scPanel.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
+
+        $scCb = New-Object System.Windows.Controls.CheckBox
+        $scCb.Content = "$scope ($($scopeItems.Count) folders)"
+        $scCb.Tag = $scope
+        $scCb.IsChecked = $true
+        $scCb.FontWeight = 'SemiBold'
+        $scCb.FontSize = 11
+        $scCb.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#9CDCFE'))
+        $scCb.Margin = New-Object System.Windows.Thickness(0, 0, 0, 4)
+        $scPanel.Children.Add($scCb) | Out-Null
+        $scopeCbsMap[$scope] = $scCb
+
+        $wp = New-Object System.Windows.Controls.WrapPanel
+        $wp.Margin = New-Object System.Windows.Thickness(16, 0, 0, 0)
+
+        $thisScopeCbs = New-Object System.Collections.Generic.List[object]
+        foreach ($key in $scopeItems) {
+            $appName = $key.Substring($prefix.Length)
+            $cb = New-WBSubCheckBox -Label $appName -TagValue $key -Checked $true -Available $true -ToolTipText $key
+            $wp.Children.Add($cb) | Out-Null
+            $allItemCbs.Add($cb)
+            $thisScopeCbs.Add($cb)
+        }
+
+        $scCb.Add_Click({
+            if ($script:SyncingRestoreChecks) { return }
+            $script:SyncingRestoreChecks = $true
+            try {
+                $st = ($scCb.IsChecked -eq $true)
+                foreach ($c in $thisScopeCbs) {
+                    if ($c.Visibility -eq 'Visible') { $c.IsChecked = $st }
+                }
+                $masterCb.IsChecked = (@($allItemCbs | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+                & $updateCount
+            } finally { $script:SyncingRestoreChecks = $false }
+        }.GetNewClosure())
+
+        foreach ($c in $thisScopeCbs) {
+            $c.Add_Click({
+                if ($script:SyncingRestoreChecks) { return }
+                $script:SyncingRestoreChecks = $true
+                try {
+                    $scCb.IsChecked = (@($thisScopeCbs | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+                    $masterCb.IsChecked = (@($allItemCbs | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+                    & $updateCount
+                } finally { $script:SyncingRestoreChecks = $false }
+            }.GetNewClosure())
+        }
+
+        $scPanel.Children.Add($wp) | Out-Null
+        $scopesStack.Children.Add($scPanel) | Out-Null
+    }
+
+    $masterCb.Add_Click({
+        if ($script:SyncingRestoreChecks) { return }
+        $script:SyncingRestoreChecks = $true
+        try {
+            $st = ($masterCb.IsChecked -eq $true)
+            foreach ($s in $scopeCbsMap.Values) { $s.IsChecked = $st }
+            foreach ($c in $allItemCbs) { $c.IsChecked = $st }
+            & $updateCount
+        } finally { $script:SyncingRestoreChecks = $false }
+    }.GetNewClosure())
+
+    $filterBox.Add_TextChanged({
+        $q = $filterBox.Text.Trim()
+        foreach ($c in $allItemCbs) {
+            if ([string]::IsNullOrWhiteSpace($q)) {
+                $c.Visibility = 'Visible'
+            }
+            else {
+                $c.Visibility = if (([string]$c.Tag).IndexOf($q, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { 'Visible' } else { 'Collapsed' }
+            }
+        }
+    }.GetNewClosure())
+
+    $allBtn.Add_Click({
+        $script:SyncingRestoreChecks = $true
+        try {
+            foreach ($c in $allItemCbs) {
+                if ($c.Visibility -eq 'Visible') { $c.IsChecked = $true }
+            }
+            foreach ($sc in $scopeCbsMap.Keys) {
+                $scopeCbsMap[$sc].IsChecked = (@($allItemCbs | Where-Object { ([string]$_.Tag).StartsWith("$sc\") -and $_.IsChecked -eq $true }).Count -gt 0)
+            }
+            $masterCb.IsChecked = (@($allItemCbs | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+            & $updateCount
+        } finally { $script:SyncingRestoreChecks = $false }
+    }.GetNewClosure())
+
+    $noneBtn.Add_Click({
+        $script:SyncingRestoreChecks = $true
+        try {
+            foreach ($c in $allItemCbs) {
+                if ($c.Visibility -eq 'Visible') { $c.IsChecked = $false }
+            }
+            foreach ($sc in $scopeCbsMap.Keys) {
+                $scopeCbsMap[$sc].IsChecked = (@($allItemCbs | Where-Object { ([string]$_.Tag).StartsWith("$sc\") -and $_.IsChecked -eq $true }).Count -gt 0)
+            }
+            $masterCb.IsChecked = (@($allItemCbs | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+            & $updateCount
+        } finally { $script:SyncingRestoreChecks = $false }
+    }.GetNewClosure())
+
+    & $updateCount
+
+    $sv.Content = $scopesStack
+    $expOuter.Children.Add($sv) | Out-Null
+    $exp.Content = $expOuter
+    $sp.Children.Add($exp) | Out-Null
+
+    $card.Child = $sp
+    $RestoreItemsPanel.Children.Add($card) | Out-Null
+
+    return [PSCustomObject]@{
+        MasterCheck     = $masterCb
+        ItemChecks      = $allItemCbs.ToArray()
+        ScopeChecks     = $scopeCbsMap
+        UpdateCountFunc = $updateCount
     }
 }
 
@@ -7625,11 +8162,22 @@ function Load-SelectedRestoreBackup {
         }
 
         if ($summary.AvailableCategories -contains 'AppData') {
-            $built = Build-RestoreCategoryCard -CategoryKey 'AppData' -Title 'AppData' `
-                -Subtitle "Scopes: $($summary.AppDataScopes -join ', ')" `
-                -SubItems $summary.AppDataScopes -SubHeader 'Backed-up Scopes:'
-            $map.CategoryChecks['AppData'] = $built.MasterCheck
-            $map.AppDataChecks = $built.SubChecks1
+            if ($summary.AppDataItems -and $summary.AppDataItems.Count -gt 0) {
+                $built = Build-RestoreAppDataCard -AppDataItems $summary.AppDataItems -AppDataScopes $summary.AppDataScopes
+                $map.CategoryChecks['AppData'] = $built.MasterCheck
+                $map.AppDataChecks = $built.ItemChecks
+                $map.AppDataScopeChecks = $built.ScopeChecks
+                $map.UpdateAppDataCount = $built.UpdateCountFunc
+                $map.AppDataUsesItems = $true
+            }
+            else {
+                $built = Build-RestoreCategoryCard -CategoryKey 'AppData' -Title 'AppData' `
+                    -Subtitle "Scopes: $($summary.AppDataScopes -join ', ')" `
+                    -SubItems $summary.AppDataScopes -SubHeader 'Backed-up Scopes:'
+                $map.CategoryChecks['AppData'] = $built.MasterCheck
+                $map.AppDataChecks = $built.SubChecks1
+                $map.AppDataUsesItems = $false
+            }
         }
 
         if ($summary.AvailableCategories -contains 'BrowserData') {
@@ -7740,9 +8288,13 @@ $RestoreSelectAllBtn.Add_Click({
     $script:SyncingRestoreChecks = $true
     try {
         foreach ($cb in $script:RestoreControlMap.CategoryChecks.Values) { $cb.IsChecked = $true }
+        if ($script:RestoreControlMap.AppDataScopeChecks) {
+            foreach ($scb in $script:RestoreControlMap.AppDataScopeChecks.Values) { $scb.IsChecked = $true }
+        }
         foreach ($cb in ($script:RestoreControlMap.FolderChecks + $script:RestoreControlMap.DotfileChecks + $script:RestoreControlMap.AppDataChecks + $script:RestoreControlMap.BrowserChecks)) {
             $cb.IsChecked = $true
         }
+        if ($script:RestoreControlMap.UpdateAppDataCount) { & $script:RestoreControlMap.UpdateAppDataCount }
     } finally { $script:SyncingRestoreChecks = $false }
 })
 
@@ -7751,9 +8303,13 @@ $RestoreSelectNoneBtn.Add_Click({
     $script:SyncingRestoreChecks = $true
     try {
         foreach ($cb in $script:RestoreControlMap.CategoryChecks.Values) { $cb.IsChecked = $false }
+        if ($script:RestoreControlMap.AppDataScopeChecks) {
+            foreach ($scb in $script:RestoreControlMap.AppDataScopeChecks.Values) { $scb.IsChecked = $false }
+        }
         foreach ($cb in ($script:RestoreControlMap.FolderChecks + $script:RestoreControlMap.DotfileChecks + $script:RestoreControlMap.AppDataChecks + $script:RestoreControlMap.BrowserChecks)) {
             $cb.IsChecked = $false
         }
+        if ($script:RestoreControlMap.UpdateAppDataCount) { & $script:RestoreControlMap.UpdateAppDataCount }
     } finally { $script:SyncingRestoreChecks = $false }
 })
 
@@ -7816,11 +8372,13 @@ $StartRestoreBtn.Add_Click({
     $selectedCategories = New-Object System.Collections.Generic.List[string]
     $selFolders  = @($map.FolderChecks  | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
     $selDotfiles = @($map.DotfileChecks | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
-    $selScopes   = @($map.AppDataChecks | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selAppDataChecked = @($map.AppDataChecks | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selScopes       = if (-not $map.AppDataUsesItems) { $selAppDataChecked } else { $null }
+    $selAppDataItems = if ($map.AppDataUsesItems) { $selAppDataChecked } else { $null }
     $selBrowsers = @($map.BrowserChecks | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
 
     if ($map.CategoryChecks.ContainsKey('UserData') -and ($map.CategoryChecks['UserData'].IsChecked -eq $true) -and ($selFolders.Count -gt 0 -or $selDotfiles.Count -gt 0)) { $selectedCategories.Add('UserData') }
-    if ($map.CategoryChecks.ContainsKey('AppData') -and ($map.CategoryChecks['AppData'].IsChecked -eq $true) -and ($selScopes.Count -gt 0)) { $selectedCategories.Add('AppData') }
+    if ($map.CategoryChecks.ContainsKey('AppData') -and ($map.CategoryChecks['AppData'].IsChecked -eq $true) -and ($selAppDataChecked.Count -gt 0)) { $selectedCategories.Add('AppData') }
     if ($map.CategoryChecks.ContainsKey('BrowserData') -and ($map.CategoryChecks['BrowserData'].IsChecked -eq $true) -and ($selBrowsers.Count -gt 0)) { $selectedCategories.Add('BrowserData') }
     if ($map.CategoryChecks.ContainsKey('Credentials') -and ($map.CategoryChecks['Credentials'].IsChecked -eq $true)) { $selectedCategories.Add('Credentials') }
     if ($map.CategoryChecks.ContainsKey('WifiProfiles') -and ($map.CategoryChecks['WifiProfiles'].IsChecked -eq $true)) { $selectedCategories.Add('WifiProfiles') }
@@ -7869,6 +8427,7 @@ $StartRestoreBtn.Add_Click({
         SelectedFolders       = $selFolders
         SelectedDotfiles      = $selDotfiles
         SelectedAppDataScopes = $selScopes
+        SelectedAppDataItems  = $selAppDataItems
         SelectedBrowsers      = $selBrowsers
         ConflictPolicy        = $policy
         EncryptionPassword    = $encPassword
