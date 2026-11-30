@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 param(
     [switch]$RunHidden,
     [switch]$LoadFunctionsOnly
@@ -575,6 +575,2526 @@ function Get-OptimizeRegistryMap {
 
 #endregion
 
+#region WinBackup Engine
+
+function Get-WinBackupDefaultConfig {
+    [CmdletBinding()]
+    param()
+    return [PSCustomObject]@{
+        userFolders = @(
+            'Desktop', 'Documents', 'Downloads', 'Pictures', 'Videos',
+            'Music', 'Favorites', 'SavedGames', 'Contacts', 'Links'
+        )
+        userDotfiles = @(
+            '.ssh', '.gitconfig', '.git-credentials', '.aws', '.kube',
+            '.docker\config.json', '.wslconfig', '.npmrc', '.pypirc',
+            '.vimrc', '.bashrc', '.zshrc'
+        )
+        userDataExcludeDirs = @(
+            'SteamLibrary', 'steamapps', 'Steam\steamapps', 'Steam\depotcache',
+            'Steam\shadercache', 'Steam\downloading', 'Steam\workshop'
+        )
+        userDataExcludeFiles = @()
+        excludeSteamGames = $true
+        appDataScopes = @('Roaming', 'Local', 'LocalLow')
+        appDataExcludeDirs = @(
+            'Temp', 'tmp', 'Cache', 'Cache_Data', 'Caches', 'Code Cache', 'GPUCache',
+            'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'GrShaderCache',
+            'ShaderCache', 'D3DSCache', 'CrashDumps', 'Crashpad', 'SquirrelTemp',
+            'Packages', 'Microsoft\Windows\INetCache', 'Microsoft\Windows\WebCache',
+            'Microsoft\Windows\Explorer', 'Microsoft\Windows\Temporary Internet Files',
+            'Microsoft\Edge\User Data', 'Google\Chrome\User Data',
+            'BraveSoftware\Brave-Browser\User Data', 'Vivaldi\User Data',
+            'Opera Software\Opera Stable', 'Opera Software\Opera GX Stable',
+            'Mozilla\Firefox\Profiles', 'LibreWolf\Profiles', 'zen\Profiles',
+            'node_modules', 'npm-cache', 'pip\Cache', 'NuGet\v3-cache',
+            'NuGet\http-cache', 'Yarn\Cache', 'pnpm-store', 'JetBrains\*\caches',
+            'Code\Cache', 'Code\CachedData', 'Code\CachedExtensionVSIXs',
+            'Code\User\workspaceStorage', 'Discord\Cache', 'Discord\Code Cache',
+            'Discord\GPUCache', 'Slack\Cache', 'Slack\Code Cache', 'Spotify\Data',
+            'Spotify\Storage', 'Steam\htmlcache', 'Steam\steamapps', 'Steam\depotcache',
+            'Steam\shadercache', 'Steam\downloading', 'Steam\workshop', 'SteamLibrary',
+            'steamapps', 'NVIDIA\DXCache', 'NVIDIA\GLCache', 'AMD\DxCache', 'Intel\ShaderCache'
+        )
+        appDataExcludeFiles = @(
+            '*.tmp', '*.temp', '*.dmp', '*.hdmp', '*.mdmp', '*.log', '*.etl',
+            '*.lock', 'Thumbs.db', 'desktop.ini', 'ntuser.dat*', 'UsrClass.dat*'
+        )
+        browserCacheExcludeDirs = @(
+            'Cache', 'Cache_Data', 'Code Cache', 'GPUCache', 'DawnCache',
+            'DawnGraphiteCache', 'DawnWebGPUCache', 'GrShaderCache', 'ShaderCache',
+            'Service Worker\CacheStorage', 'Service Worker\ScriptCache', 'Crashpad',
+            'BrowserMetrics', 'Safe Browsing', 'OptimizationHints', 'ComponentCRX',
+            'cache2', 'startupCache', 'jumpListCache', 'thumbnails', 'shader-cache'
+        )
+        browserCacheExcludeFiles = @(
+            '*.tmp', '*.log', 'LOCK', 'lockfile', 'parent.lock', '.parentlock'
+        )
+        robocopyThreads       = 8
+        robocopyRetries       = 2
+        robocopyWaitSeconds   = 2
+        defaultConflictPolicy = 'BackupBeforeOverwrite'
+    }
+}
+
+function Initialize-WBLogFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+    $parent = Split-Path -Path $Path -Parent
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $script:WBLogFilePath = $Path
+    $header = "=== WinBackup Log Started: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
+    Add-Content -LiteralPath $script:WBLogFilePath -Value $header -Encoding UTF8
+}
+
+function Reset-WBLogFile {
+    [CmdletBinding()]
+    param()
+    $script:WBLogFilePath = $null
+}
+
+function Write-WBLog {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Message,
+
+        [ValidateSet('INFO', 'OK', 'WARN', 'ERROR', 'DRYRUN')]
+        [string]$Level = 'INFO'
+    )
+
+    $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $line = "[$timestamp] [$Level] $Message"
+
+    if ($script:WBSyncHash -and $script:WBSyncHash.LogQueue) {
+        $script:WBSyncHash.LogQueue.Enqueue($line)
+    }
+
+    if ($script:WBLogFilePath) {
+        try {
+            Add-Content -LiteralPath $script:WBLogFilePath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+        }
+        catch {
+            # Ignore logging I/O errors so main operation continues
+        }
+    }
+}
+
+function Test-WBCancelled {
+    [CmdletBinding()]
+    param()
+    if ($script:WBSyncHash -and $script:WBSyncHash.CancelRequested) {
+        throw 'Operation cancelled by user.'
+    }
+}
+
+function Test-WBIsAdmin {
+    [CmdletBinding()]
+    param()
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-CurrentUserContext {
+    [CmdletBinding()]
+    param()
+
+    $sid = ''
+    try {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    }
+    catch {
+        $sid = 'UNKNOWN'
+    }
+
+    $osCaption = 'Windows'
+    $osBuild = ''
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $osCaption = $os.Caption
+        $osBuild = "$($os.Version) (Build $($os.BuildNumber))"
+    }
+    catch {
+        $osCaption = [System.Environment]::OSVersion.VersionString
+    }
+
+    return [PSCustomObject]@{
+        ComputerName = $env:COMPUTERNAME
+        UserName     = $env:USERNAME
+        UserDomain   = $env:USERDOMAIN
+        UserSID      = $sid
+        UserProfile  = $env:USERPROFILE
+        OSCaption    = $osCaption
+        OSBuild      = $osBuild
+        Timestamp    = (Get-Date -Format 'o')
+    }
+}
+
+function Ensure-WBDirectory {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [switch]$DryRun
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        if ($DryRun) {
+            Write-WBLog "[DryRun] Would create directory: $Path" -Level DRYRUN
+        }
+        else {
+            New-Item -ItemType Directory -Path $Path -Force | Out-Null
+        }
+    }
+}
+
+function Format-ByteSize {
+    [CmdletBinding()]
+    param([double]$Bytes)
+
+    if ($Bytes -ge 1TB) { return ('{0:N2} TB' -f ($Bytes / 1TB)) }
+    if ($Bytes -ge 1GB) { return ('{0:N2} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:N1} MB' -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ('{0:N0} KB' -f ($Bytes / 1KB)) }
+    return ('{0:N0} B' -f $Bytes)
+}
+
+function Format-Duration {
+    [CmdletBinding()]
+    param([double]$Seconds)
+
+    if ($Seconds -lt 0 -or [double]::IsNaN($Seconds) -or [double]::IsInfinity($Seconds)) {
+        return '--:--'
+    }
+    $span = [TimeSpan]::FromSeconds([Math]::Round($Seconds))
+    if ($span.TotalDays -ge 1) {
+        return ('{0}d {1:00}:{2:00}:{3:00}' -f [int][Math]::Floor($span.TotalDays), $span.Hours, $span.Minutes, $span.Seconds)
+    }
+    if ($span.TotalHours -ge 1) {
+        return ('{0}:{1:00}:{2:00}' -f [int][Math]::Floor($span.TotalHours), $span.Minutes, $span.Seconds)
+    }
+    return ('{0:00}:{1:00}' -f $span.Minutes, $span.Seconds)
+}
+
+function ConvertFrom-SecureStringToPlainText {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [Security.SecureString]$SecureString
+    )
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecureString)
+    try {
+        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    }
+    finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+}
+
+function Get-DerivedKeys {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Password,
+
+        [Parameter(Mandatory = $true)]
+        [byte[]]$Salt,
+
+        [int]$Iterations = 100000,
+
+        [string]$Kdf = 'PBKDF2-SHA256'
+    )
+
+    $passwordBytes = [System.Text.Encoding]::UTF8.GetBytes($Password)
+    $kdfUsed = $Kdf
+    $pbkdf2 = $null
+
+    try {
+        if ($Kdf -eq 'PBKDF2-SHA256') {
+            try {
+                $pbkdf2 = New-Object System.Security.Cryptography.Rfc2898DeriveBytes(
+                    $passwordBytes,
+                    $Salt,
+                    $Iterations,
+                    [System.Security.Cryptography.HashAlgorithmName]::SHA256
+                )
+            }
+            catch {
+                $kdfUsed = 'PBKDF2-SHA1'
+                $pbkdf2 = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($passwordBytes, $Salt, $Iterations)
+            }
+        }
+        else {
+            $pbkdf2 = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($passwordBytes, $Salt, $Iterations)
+        }
+
+        $keyMaterial = $pbkdf2.GetBytes(64)
+        $encKey = New-Object byte[] 32
+        $macKey = New-Object byte[] 32
+        [Array]::Copy($keyMaterial, 0, $encKey, 0, 32)
+        [Array]::Copy($keyMaterial, 32, $macKey, 0, 32)
+
+        return [PSCustomObject]@{
+            EncKey = $encKey
+            MacKey = $macKey
+            Kdf    = $kdfUsed
+        }
+    }
+    finally {
+        if ($pbkdf2) { $pbkdf2.Dispose() }
+        [Array]::Clear($passwordBytes, 0, $passwordBytes.Length)
+    }
+}
+
+function Compare-ByteArraysConstantTime {
+    [CmdletBinding()]
+    param(
+        [byte[]]$A,
+        [byte[]]$B
+    )
+    if ($null -eq $A -or $null -eq $B -or $A.Length -ne $B.Length) {
+        return $false
+    }
+    $diff = 0
+    for ($i = 0; $i -lt $A.Length; $i++) {
+        $diff = $diff -bor ($A[$i] -bxor $B[$i])
+    }
+    return ($diff -eq 0)
+}
+
+function Protect-StringToFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PlainText,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath,
+
+        [Parameter(Mandatory = $true)]
+        [Security.SecureString]$Password
+    )
+
+    $plainPassword = ConvertFrom-SecureStringToPlainText -SecureString $Password
+    $iterations = 100000
+
+    $salt = New-Object byte[] 16
+    $iv = New-Object byte[] 16
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($salt)
+        $rng.GetBytes($iv)
+    }
+    finally {
+        $rng.Dispose()
+    }
+
+    $keys = Get-DerivedKeys -Password $plainPassword -Salt $salt -Iterations $iterations -Kdf 'PBKDF2-SHA256'
+    $plainBytes = [System.Text.Encoding]::UTF8.GetBytes($PlainText)
+
+    $aes = [System.Security.Cryptography.Aes]::Create()
+    $aes.KeySize = 256
+    $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
+    $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+    $aes.Key = $keys.EncKey
+    $aes.IV = $iv
+
+    $cipherBytes = $null
+    try {
+        $encryptor = $aes.CreateEncryptor()
+        try {
+            $cipherBytes = $encryptor.TransformFinalBlock($plainBytes, 0, $plainBytes.Length)
+        }
+        finally {
+            $encryptor.Dispose()
+        }
+    }
+    finally {
+        $aes.Dispose()
+        [Array]::Clear($plainBytes, 0, $plainBytes.Length)
+    }
+
+    # Encrypt-then-MAC: HMAC-SHA256 over (salt || iv || ciphertext)
+    $macInput = New-Object byte[] ($salt.Length + $iv.Length + $cipherBytes.Length)
+    [Array]::Copy($salt, 0, $macInput, 0, $salt.Length)
+    [Array]::Copy($iv, 0, $macInput, $salt.Length, $iv.Length)
+    [Array]::Copy($cipherBytes, 0, $macInput, $salt.Length + $iv.Length, $cipherBytes.Length)
+
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256(,$keys.MacKey)
+    try {
+        $tag = $hmac.ComputeHash($macInput)
+    }
+    finally {
+        $hmac.Dispose()
+    }
+
+    $envelope = [ordered]@{
+        version    = 1
+        cipher     = 'AES-256-CBC'
+        mac        = 'HMAC-SHA256'
+        kdf        = $keys.Kdf
+        iterations = $iterations
+        salt       = [Convert]::ToBase64String($salt)
+        iv         = [Convert]::ToBase64String($iv)
+        hmac       = [Convert]::ToBase64String($tag)
+        ciphertext = [Convert]::ToBase64String($cipherBytes)
+    }
+
+    $parent = Split-Path -Path $OutputPath -Parent
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+
+    ($envelope | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $OutputPath -Encoding UTF8
+}
+
+function Unprotect-StringFromFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$InputPath,
+
+        [Parameter(Mandatory = $true)]
+        [Security.SecureString]$Password
+    )
+
+    if (-not (Test-Path -LiteralPath $InputPath)) {
+        throw "Encrypted file not found: $InputPath"
+    }
+
+    $envelope = (Get-Content -LiteralPath $InputPath -Raw -Encoding UTF8) | ConvertFrom-Json
+    $salt = [Convert]::FromBase64String($envelope.salt)
+    $iv = [Convert]::FromBase64String($envelope.iv)
+    $expectedTag = [Convert]::FromBase64String($envelope.hmac)
+    $cipherBytes = [Convert]::FromBase64String($envelope.ciphertext)
+    $iterations = [int]$envelope.iterations
+    $kdf = [string]$envelope.kdf
+
+    $plainPassword = ConvertFrom-SecureStringToPlainText -SecureString $Password
+    $keys = Get-DerivedKeys -Password $plainPassword -Salt $salt -Iterations $iterations -Kdf $kdf
+
+    $macInput = New-Object byte[] ($salt.Length + $iv.Length + $cipherBytes.Length)
+    [Array]::Copy($salt, 0, $macInput, 0, $salt.Length)
+    [Array]::Copy($iv, 0, $macInput, $salt.Length, $iv.Length)
+    [Array]::Copy($cipherBytes, 0, $macInput, $salt.Length + $iv.Length, $cipherBytes.Length)
+
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256(,$keys.MacKey)
+    try {
+        $actualTag = $hmac.ComputeHash($macInput)
+    }
+    finally {
+        $hmac.Dispose()
+    }
+
+    if (-not (Compare-ByteArraysConstantTime -A $expectedTag -B $actualTag)) {
+        throw "Decryption failed for '$InputPath': incorrect password or corrupted file."
+    }
+
+    $aes = [System.Security.Cryptography.Aes]::Create()
+    $aes.KeySize = 256
+    $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
+    $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+    $aes.Key = $keys.EncKey
+    $aes.IV = $iv
+
+    try {
+        $decryptor = $aes.CreateDecryptor()
+        try {
+            $plainBytes = $decryptor.TransformFinalBlock($cipherBytes, 0, $cipherBytes.Length)
+            return [System.Text.Encoding]::UTF8.GetString($plainBytes)
+        }
+        finally {
+            $decryptor.Dispose()
+        }
+    }
+    finally {
+        $aes.Dispose()
+    }
+}
+
+function Format-WBProcessArguments {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$ArgList
+    )
+    $quoted = foreach ($a in $ArgList) {
+        if ([string]::IsNullOrEmpty($a)) { '""' }
+        elseif ($a -match '[\s"]') {
+            $escaped = $a -replace '(\\*)"', '$1$1\"'
+            $escaped = $escaped -replace '(\\+)$', '$1$1'
+            "`"$escaped`""
+        }
+        else { $a }
+    }
+    return ($quoted -join ' ')
+}
+
+function Update-WBProgressUi {
+    [CmdletBinding()]
+    param(
+        [string]$Activity = '',
+        [Nullable[int]]$Percent = $null,
+        [double]$CurrentBytes = 0,
+        [double]$TotalBytes = 0,
+        [TimeSpan]$Elapsed = [TimeSpan]::Zero,
+        [string]$Status = ''
+    )
+
+    if (-not $script:WBSyncHash) { return }
+
+    if ($Status) {
+        $script:WBSyncHash.StatusMsg = if ($Activity) { "$Activity - $Status" } else { $Status }
+        return
+    }
+
+    if ($null -ne $Percent) {
+        $pct = [Math]::Max(0, [Math]::Min(100, [int]$Percent))
+        $script:WBSyncHash.Progress = $pct
+
+        $speedText = ''
+        $etaText = ''
+        if ($Elapsed.TotalSeconds -ge 1 -and $CurrentBytes -gt 0) {
+            $speed = $CurrentBytes / $Elapsed.TotalSeconds
+            $speedText = (Format-ByteSize -Bytes $speed) + '/s'
+            if ($TotalBytes -gt $CurrentBytes) {
+                $etaText = 'ETA ' + (Format-Duration -Seconds (($TotalBytes - $CurrentBytes) / $speed))
+            }
+        }
+
+        $bytesText = if ($TotalBytes -gt 0) {
+            '{0} / {1}' -f (Format-ByteSize -Bytes $CurrentBytes), (Format-ByteSize -Bytes $TotalBytes)
+        }
+        else {
+            Format-ByteSize -Bytes $CurrentBytes
+        }
+
+        $msg = "$Activity ($bytesText"
+        if ($speedText) { $msg += ", $speedText" }
+        if ($etaText) { $msg += ", $etaText" }
+        $msg += ')'
+        $script:WBSyncHash.StatusMsg = $msg
+    }
+}
+
+function Get-RobocopyPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$CoreArgs
+    )
+
+    $planArgs = New-Object System.Collections.Generic.List[string]
+    foreach ($a in $CoreArgs) { $planArgs.Add($a) }
+    $planArgs.Add('/L')
+    $planArgs.Add('/BYTES')
+    $planArgs.Add('/NJH')
+    $planArgs.Add('/NFL')
+    $planArgs.Add('/NDL')
+
+    $out = & robocopy.exe @planArgs 2>&1
+
+    $numericRows = New-Object System.Collections.Generic.List[object]
+    foreach ($line in $out) {
+        if ([string]$line -match '^\s*[^:]+:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$') {
+            $numericRows.Add([PSCustomObject]@{
+                Total  = [int64]$Matches[1]
+                Copied = [int64]$Matches[2]
+            })
+        }
+    }
+
+    if ($numericRows.Count -ge 3) {
+        return [PSCustomObject]@{
+            TotalBytes = $numericRows[2].Copied
+            TotalFiles = $numericRows[1].Copied
+        }
+    }
+    return [PSCustomObject]@{ TotalBytes = [int64]0; TotalFiles = [int64]0 }
+}
+
+function Backup-ConflictingFiles {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Source,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Destination,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PreRestoreDir,
+
+        [switch]$DryRun
+    )
+
+    if (-not (Test-Path -LiteralPath $Source) -or -not (Test-Path -LiteralPath $Destination)) {
+        return 0
+    }
+
+    $backedUpCount = 0
+    $sourceRoot = (Resolve-Path -LiteralPath $Source).Path.TrimEnd('\')
+
+    $sourceFiles = Get-ChildItem -LiteralPath $sourceRoot -File -Recurse -ErrorAction SilentlyContinue
+    foreach ($file in $sourceFiles) {
+        Test-WBCancelled
+        $relPath = $file.FullName.Substring($sourceRoot.Length).TrimStart('\')
+        $targetFile = Join-Path -Path $Destination -ChildPath $relPath
+
+        if (Test-Path -LiteralPath $targetFile) {
+            $backupFile = Join-Path -Path $PreRestoreDir -ChildPath $relPath
+            if ($DryRun) {
+                $backedUpCount++
+            }
+            else {
+                $backupParent = Split-Path -Path $backupFile -Parent
+                if (-not (Test-Path -LiteralPath $backupParent)) {
+                    New-Item -ItemType Directory -Path $backupParent -Force | Out-Null
+                }
+                Copy-Item -LiteralPath $targetFile -Destination $backupFile -Force -ErrorAction SilentlyContinue
+                $backedUpCount++
+            }
+        }
+    }
+
+    if ($backedUpCount -gt 0) {
+        if ($DryRun) {
+            Write-WBLog "[DryRun] Would back up $backedUpCount existing file(s) to $PreRestoreDir before overwriting." -Level DRYRUN
+        }
+        else {
+            Write-WBLog "Backed up $backedUpCount existing file(s) to $PreRestoreDir before overwriting." -Level INFO
+        }
+    }
+
+    return $backedUpCount
+}
+
+function Resolve-ExcludeDirs {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BaseRoot,
+
+        [string[]]$ExcludeDirs = @(),
+        [string[]]$ExtraExcludeDirs = @(),
+        [string]$ScopePrefix = ''
+    )
+
+    $resolved = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    $allEntries = @()
+    if ($ExcludeDirs) { $allEntries += $ExcludeDirs }
+    if ($ExtraExcludeDirs) { $allEntries += $ExtraExcludeDirs }
+
+    foreach ($rawEntry in $allEntries) {
+        if ([string]::IsNullOrWhiteSpace($rawEntry)) { continue }
+        $entry = $rawEntry.Trim()
+
+        if ([System.IO.Path]::IsPathRooted($entry)) {
+            $candidate = $entry.TrimEnd('\')
+            if ($candidate -match '^[A-Za-z]:$') { $candidate += '\' }
+        }
+        elseif ($entry.Contains('\')) {
+            $rel = $entry.TrimStart('\')
+            if ($ScopePrefix -and $rel.StartsWith("$ScopePrefix\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $rel = $rel.Substring($ScopePrefix.Length + 1)
+            }
+            $candidate = (Join-Path -Path $BaseRoot -ChildPath $rel).TrimEnd('\')
+        }
+        else {
+            $candidate = $entry
+        }
+
+        if ($seen.Add($candidate)) {
+            $resolved.Add($candidate)
+        }
+    }
+
+    return $resolved.ToArray()
+}
+
+function Invoke-SafeRobocopy {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Source,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Destination,
+
+        [string[]]$ExcludeDirs = @(),
+        [string[]]$ExcludeFiles = @(),
+        [int]$Threads = 8,
+        [int]$Retries = 2,
+        [int]$WaitSeconds = 2,
+
+        [ValidateSet('Overwrite', 'SkipExisting', 'BackupBeforeOverwrite')]
+        [string]$ConflictPolicy = 'Overwrite',
+
+        [string]$PreRestoreBackupDir = '',
+        [switch]$DryRun,
+
+        [switch]$ShowProgress,
+        [string]$Activity = 'Robocopy'
+    )
+
+    Test-WBCancelled
+
+    if (-not (Test-Path -LiteralPath $Source)) {
+        Write-WBLog "Source path does not exist, skipping: $Source" -Level WARN
+        return [PSCustomObject]@{ Success = $true; ExitCode = 0; Skipped = $true }
+    }
+
+    if ($ConflictPolicy -eq 'BackupBeforeOverwrite' -and $PreRestoreBackupDir) {
+        Backup-ConflictingFiles -Source $Source -Destination $Destination -PreRestoreDir $PreRestoreBackupDir -DryRun:$DryRun | Out-Null
+    }
+
+    if (-not $DryRun) {
+        Ensure-WBDirectory -Path $Destination
+    }
+
+    $cleanSource = $Source.TrimEnd('\')
+    if ($cleanSource -match '^[A-Za-z]:$') { $cleanSource += '\' }
+    $cleanDest = $Destination.TrimEnd('\')
+    if ($cleanDest -match '^[A-Za-z]:$') { $cleanDest += '\' }
+
+    $coreArgs = New-Object System.Collections.Generic.List[string]
+    $coreArgs.Add($cleanSource)
+    $coreArgs.Add($cleanDest)
+    $coreArgs.Add('/E')
+    $coreArgs.Add('/COPY:DAT')
+    $coreArgs.Add('/DCOPY:DAT')
+    $coreArgs.Add('/XJ')
+    $coreArgs.Add("/R:$Retries")
+    $coreArgs.Add("/W:$WaitSeconds")
+
+    if ($ConflictPolicy -eq 'SkipExisting') {
+        $coreArgs.Add('/XC')
+        $coreArgs.Add('/XN')
+        $coreArgs.Add('/XO')
+    }
+
+    if ($ExcludeDirs -and $ExcludeDirs.Count -gt 0) {
+        $coreArgs.Add('/XD')
+        foreach ($d in $ExcludeDirs) {
+            if (-not [string]::IsNullOrWhiteSpace($d)) {
+                $coreArgs.Add($d)
+            }
+        }
+    }
+
+    if ($ExcludeFiles -and $ExcludeFiles.Count -gt 0) {
+        $coreArgs.Add('/XF')
+        foreach ($f in $ExcludeFiles) {
+            if (-not [string]::IsNullOrWhiteSpace($f)) {
+                $coreArgs.Add($f)
+            }
+        }
+    }
+
+    $useProgress = [bool]$ShowProgress -and -not $DryRun
+
+    $argsList = New-Object System.Collections.Generic.List[string]
+    foreach ($a in $coreArgs) { $argsList.Add($a) }
+    $argsList.Add("/MT:$Threads")
+    $argsList.Add('/NP')
+    $argsList.Add('/NJH')
+    $argsList.Add('/NDL')
+    if ($useProgress) {
+        $argsList.Add('/BYTES')
+    }
+    else {
+        $argsList.Add('/NFL')
+    }
+
+    if ($DryRun) {
+        $argsList.Add('/L')
+    }
+
+    $actionLabel = if ($DryRun) { '[DryRun] Robocopy' } else { 'Robocopy' }
+    Write-WBLog "$actionLabel`: '$cleanSource' -> '$cleanDest' (Policy: $ConflictPolicy)" -Level $(if ($DryRun) { 'DRYRUN' } else { 'INFO' })
+
+    $totalBytes = [int64]0
+    if ($useProgress) {
+        Update-WBProgressUi -Activity $Activity -Status 'Scanning source (calculating size)...'
+        $plan = Get-RobocopyPlan -CoreArgs $coreArgs.ToArray()
+        $totalBytes = [int64]$plan.TotalBytes
+    }
+
+    $copiedBytes = [int64]0
+    $startTime = Get-Date
+    $lastUpdate = [DateTime]::MinValue
+    $tailLines = New-Object System.Collections.Generic.List[string]
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'robocopy.exe'
+    $psi.Arguments = Format-WBProcessArguments -ArgList $argsList.ToArray()
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    if ($script:WBSyncHash) { $script:WBSyncHash.ActiveChildPid = $proc.Id }
+
+    try {
+        while ($null -ne ($line = $proc.StandardOutput.ReadLine())) {
+            if ($script:WBSyncHash -and $script:WBSyncHash.CancelRequested) {
+                try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+                throw 'Operation cancelled by user.'
+            }
+            $tailLines.Add($line)
+            if ($tailLines.Count -gt 20) { $tailLines.RemoveAt(0) }
+
+            if ($useProgress) {
+                $tokens = $line -split "`t"
+                if ($tokens.Count -ge 5) {
+                    $size = [int64]0
+                    if ([int64]::TryParse($tokens[3].Trim(), [ref]$size)) {
+                        $copiedBytes += $size
+                        $now = Get-Date
+                        if (($now - $lastUpdate).TotalMilliseconds -ge 250) {
+                            $lastUpdate = $now
+                            $pct = if ($totalBytes -gt 0) {
+                                [int][Math]::Min(99, [Math]::Floor(($copiedBytes * 100.0) / $totalBytes))
+                            }
+                            else { 0 }
+                            Update-WBProgressUi -Activity $Activity -Percent $pct `
+                                -CurrentBytes $copiedBytes -TotalBytes $totalBytes -Elapsed ($now - $startTime)
+                        }
+                    }
+                }
+            }
+        }
+        $proc.WaitForExit()
+        $exitCode = $proc.ExitCode
+    }
+    finally {
+        if ($script:WBSyncHash) { $script:WBSyncHash.ActiveChildPid = $null }
+        try { $proc.Dispose() } catch {}
+    }
+
+    if ($useProgress) {
+        Update-WBProgressUi -Activity $Activity -Percent 100 `
+            -CurrentBytes ([Math]::Max($copiedBytes, $totalBytes)) -TotalBytes $totalBytes `
+            -Elapsed ((Get-Date) - $startTime)
+    }
+
+    $output = $tailLines.ToArray()
+
+    if ($exitCode -ge 8) {
+        Write-WBLog "Robocopy completed with errors (exit code $exitCode) for '$cleanSource'." -Level WARN
+        if ($script:WBLogFilePath -and $output) {
+            $summaryLines = $output | Select-Object -Last 12
+            Add-Content -LiteralPath $script:WBLogFilePath -Value ($summaryLines -join [Environment]::NewLine) -Encoding UTF8 -ErrorAction SilentlyContinue
+        }
+        return [PSCustomObject]@{ Success = $false; ExitCode = $exitCode; Skipped = $false }
+    }
+
+    Write-WBLog "Robocopy finished (exit code $exitCode): '$cleanSource'" -Level OK
+    return [PSCustomObject]@{ Success = $true; ExitCode = $exitCode; Skipped = $false }
+}
+
+function Write-BackupManifest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$ManifestData
+    )
+
+    $manifestPath = Join-Path -Path $BackupDir -ChildPath 'manifest.json'
+    $json = $ManifestData | ConvertTo-Json -Depth 8
+    Set-Content -LiteralPath $manifestPath -Value $json -Encoding UTF8
+    Write-WBLog "Saved backup manifest: $manifestPath" -Level OK
+    return $manifestPath
+}
+
+function Read-BackupManifest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir
+    )
+
+    $manifestPath = Join-Path -Path $BackupDir -ChildPath 'manifest.json'
+    if (-not (Test-Path -LiteralPath $manifestPath)) {
+        throw "Manifest not found at '$manifestPath'. Is this a valid WinBackup folder?"
+    }
+
+    $raw = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8
+    return ($raw | ConvertFrom-Json)
+}
+
+function Get-BackupFolders {
+    [CmdletBinding()]
+    param([string]$RootDir)
+    if ([string]::IsNullOrWhiteSpace($RootDir) -or -not (Test-Path -LiteralPath $RootDir)) {
+        return @()
+    }
+    if (Test-Path -LiteralPath (Join-Path -Path $RootDir -ChildPath 'manifest.json')) {
+        return @(Get-Item -LiteralPath $RootDir)
+    }
+    return @(Get-ChildItem -LiteralPath $RootDir -Directory -Filter 'WinBackup_*' -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path -LiteralPath (Join-Path -Path $_.FullName -ChildPath 'manifest.json') } |
+        Sort-Object -Property Name -Descending)
+}
+
+function Get-BackupContentsSummary {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir
+    )
+
+    $manifest = Read-BackupManifest -BackupDir $BackupDir
+
+    $userFolders = @()
+    $foldersDir = Join-Path $BackupDir 'user-data\folders'
+    if (Test-Path -LiteralPath $foldersDir) {
+        $userFolders = @(Get-ChildItem -LiteralPath $foldersDir -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+    }
+
+    $userDotfiles = @()
+    $dotfilesDir = Join-Path $BackupDir 'user-data\dotfiles'
+    if (Test-Path -LiteralPath $dotfilesDir) {
+        $topItems = @(Get-ChildItem -LiteralPath $dotfilesDir -Force -ErrorAction SilentlyContinue)
+        foreach ($ti in $topItems) {
+            if ($ti.Name -eq '.docker' -and (Test-Path -LiteralPath (Join-Path $ti.FullName 'config.json'))) {
+                $userDotfiles += '.docker\config.json'
+            }
+            else {
+                $userDotfiles += $ti.Name
+            }
+        }
+    }
+
+    $appDataScopes = @()
+    $appDataDir = Join-Path $BackupDir 'appdata'
+    if (Test-Path -LiteralPath $appDataDir) {
+        foreach ($sc in @('Roaming', 'Local', 'LocalLow')) {
+            if (Test-Path -LiteralPath (Join-Path $appDataDir $sc)) {
+                $appDataScopes += $sc
+            }
+        }
+    }
+
+    $browsers = @()
+    $browsersDir = Join-Path $BackupDir 'browsers'
+    if (Test-Path -LiteralPath $browsersDir) {
+        $browsers = @(Get-ChildItem -LiteralPath $browsersDir -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+    }
+
+    $hasEncCreds = Test-Path -LiteralPath (Join-Path $BackupDir 'credentials\generic-credentials.enc')
+    $hasPlainCreds = Test-Path -LiteralPath (Join-Path $BackupDir 'credentials\generic-credentials.json')
+    $hasCreds = $hasEncCreds -or $hasPlainCreds
+
+    $hasEncWifi = Test-Path -LiteralPath (Join-Path $BackupDir 'wifi\profiles.enc')
+    $wifiDir = Join-Path $BackupDir 'wifi'
+    $hasPlainWifi = (Test-Path -LiteralPath $wifiDir) -and (@(Get-ChildItem -LiteralPath $wifiDir -Filter '*.xml' -File -ErrorAction SilentlyContinue).Count -gt 0)
+    $hasWifi = $hasEncWifi -or $hasPlainWifi
+
+    $wingetPath = Join-Path $BackupDir 'apps\winget-apps.json'
+    $summaryPath = Join-Path $BackupDir 'apps\installed-apps-summary.md'
+    $hasWinget = Test-Path -LiteralPath $wingetPath
+    $hasSummary = Test-Path -LiteralPath $summaryPath
+    $hasApps = (Test-Path -LiteralPath (Join-Path $BackupDir 'apps'))
+
+    $availableCategories = @()
+    if ($userFolders.Count -gt 0 -or $userDotfiles.Count -gt 0) { $availableCategories += 'UserData' }
+    if ($appDataScopes.Count -gt 0) { $availableCategories += 'AppData' }
+    if ($browsers.Count -gt 0) { $availableCategories += 'BrowserData' }
+    if ($hasCreds) { $availableCategories += 'Credentials' }
+    if ($hasWifi) { $availableCategories += 'WifiProfiles' }
+    if ($hasApps) { $availableCategories += 'InstalledApps' }
+
+    return [PSCustomObject]@{
+        BackupDir           = $BackupDir
+        Manifest            = $manifest
+        AvailableCategories = $availableCategories
+        UserFolders         = $userFolders
+        UserDotfiles        = $userDotfiles
+        AppDataScopes       = $appDataScopes
+        Browsers            = $browsers
+        HasCredentials      = $hasCreds
+        HasEncryptedCreds   = $hasEncCreds
+        HasWifi             = $hasWifi
+        HasEncryptedWifi    = $hasEncWifi
+        HasAnyEncrypted     = ($hasEncCreds -or $hasEncWifi)
+        HasApps             = $hasApps
+        HasWingetApps       = $hasWinget
+        WingetAppsPath      = $wingetPath
+        HasAppsSummary      = $hasSummary
+        AppsSummaryPath     = $summaryPath
+    }
+}
+
+function Resolve-KnownFolderPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FolderName
+    )
+
+    $shellFolderMap = @{
+        'Desktop'    = 'Desktop'
+        'Documents'  = 'Personal'
+        'Downloads'  = '{374DE290-123F-4565-9164-39C4925E467B}'
+        'Pictures'   = 'My Pictures'
+        'Videos'     = 'My Video'
+        'Music'      = 'My Music'
+        'Favorites'  = 'Favorites'
+        'SavedGames' = '{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}'
+        'Contacts'   = '{56784854-C6CB-462B-8169-88E350ACB882}'
+        'Links'      = '{BFB9D5E0-C6A9-404C-B2B2-AE6DB6AF4968}'
+    }
+
+    $regPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
+    if ($shellFolderMap.ContainsKey($FolderName)) {
+        try {
+            $regValName = $shellFolderMap[$FolderName]
+            $props = Get-ItemProperty -Path $regPath -Name $regValName -ErrorAction Stop
+            $rawPath = $props.$regValName
+            if (-not [string]::IsNullOrWhiteSpace($rawPath)) {
+                $expanded = [Environment]::ExpandEnvironmentVariables($rawPath)
+                if (-not [string]::IsNullOrWhiteSpace($expanded)) {
+                    return $expanded
+                }
+            }
+        }
+        catch {
+            # Fall through to default path resolution
+        }
+    }
+
+    $defaultName = if ($FolderName -eq 'SavedGames') { 'Saved Games' } else { $FolderName }
+    return (Join-Path -Path $env:USERPROFILE -ChildPath $defaultName)
+}
+
+function Backup-UserData {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Parameter(Mandatory = $true)]
+        [PSCustomObject]$Config,
+
+        [string[]]$SelectedFolders = $null,
+        [string[]]$SelectedDotfiles = $null,
+        [string[]]$ExtraExcludeDirs = @(),
+        [string[]]$ExtraExcludeFiles = @(),
+        [switch]$DryRun,
+        [switch]$ShowProgress,
+        [string]$Activity = 'UserData'
+    )
+
+    Write-WBLog '=== Starting User Data Backup ===' -Level INFO
+    $destRoot = Join-Path -Path $BackupDir -ChildPath 'user-data'
+    $foldersDest = Join-Path -Path $destRoot -ChildPath 'folders'
+    $dotfilesDest = Join-Path -Path $destRoot -ChildPath 'dotfiles'
+
+    $stats = [ordered]@{
+        foldersBackedUp  = @()
+        dotfilesBackedUp = @()
+        warnings         = @()
+    }
+
+    $configuredExcludeDirs = @()
+    if ($Config.PSObject.Properties['userDataExcludeDirs'] -and $Config.userDataExcludeDirs) {
+        $configuredExcludeDirs = @($Config.userDataExcludeDirs)
+    }
+
+    $allExcludeFiles = @()
+    if ($Config.PSObject.Properties['userDataExcludeFiles'] -and $Config.userDataExcludeFiles) {
+        $allExcludeFiles += @($Config.userDataExcludeFiles)
+    }
+    if ($ExtraExcludeFiles) {
+        $allExcludeFiles += @($ExtraExcludeFiles)
+    }
+
+    $rawExcludeDirs = @()
+    if ($configuredExcludeDirs) { $rawExcludeDirs += $configuredExcludeDirs }
+    if ($ExtraExcludeDirs) { $rawExcludeDirs += @($ExtraExcludeDirs) }
+
+    $foldersToRun = if ($null -ne $SelectedFolders) { @($SelectedFolders) } else { @($Config.userFolders) }
+    $dotfilesToRun = if ($null -ne $SelectedDotfiles) { @($SelectedDotfiles) } else { @($Config.userDotfiles) }
+
+    foreach ($folderName in $foldersToRun) {
+        Test-WBCancelled
+        $srcPath = Resolve-KnownFolderPath -FolderName $folderName
+        if (-not (Test-Path -LiteralPath $srcPath)) {
+            Write-WBLog "Known folder '$folderName' not found at '$srcPath', skipping." -Level WARN
+            $stats.warnings += "Missing folder: $folderName ($srcPath)"
+            continue
+        }
+
+        $cleanSrcPath = $srcPath.TrimEnd('\')
+        $skipFolder = $false
+        foreach ($ex in $rawExcludeDirs) {
+            if ([string]::IsNullOrWhiteSpace($ex)) { continue }
+            $trimmedEx = $ex.Trim().TrimEnd('\')
+            if ($trimmedEx.Equals($folderName, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $trimmedEx.Equals($cleanSrcPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $skipFolder = $true
+                break
+            }
+        }
+        if ($skipFolder) {
+            Write-WBLog "Skipping excluded known folder: $folderName ($srcPath)" -Level INFO
+            continue
+        }
+
+        $targetDir = Join-Path -Path $foldersDest -ChildPath $folderName
+        $excludeDirs = Resolve-ExcludeDirs -BaseRoot $srcPath `
+            -ExcludeDirs $configuredExcludeDirs `
+            -ExtraExcludeDirs $ExtraExcludeDirs `
+            -ScopePrefix $folderName
+
+        $res = Invoke-SafeRobocopy -Source $srcPath -Destination $targetDir `
+            -ExcludeDirs $excludeDirs `
+            -ExcludeFiles $allExcludeFiles `
+            -Threads $Config.robocopyThreads `
+            -Retries $Config.robocopyRetries `
+            -WaitSeconds $Config.robocopyWaitSeconds `
+            -ConflictPolicy 'Overwrite' `
+            -DryRun:$DryRun `
+            -ShowProgress:$ShowProgress `
+            -Activity ("$Activity - $folderName")
+
+        if ($res.Success) {
+            $stats.foldersBackedUp += $folderName
+        }
+        else {
+            $stats.warnings += "Robocopy exit $($res.ExitCode) for folder $folderName"
+        }
+    }
+
+    foreach ($dotItem in $dotfilesToRun) {
+        Test-WBCancelled
+        $srcItem = Join-Path -Path $env:USERPROFILE -ChildPath $dotItem
+        if (-not (Test-Path -LiteralPath $srcItem)) {
+            continue
+        }
+
+        $destItem = Join-Path -Path $dotfilesDest -ChildPath $dotItem
+        if (Test-Path -LiteralPath $srcItem -PathType Container) {
+            $res = Invoke-SafeRobocopy -Source $srcItem -Destination $destItem `
+                -Threads $Config.robocopyThreads `
+                -Retries $Config.robocopyRetries `
+                -WaitSeconds $Config.robocopyWaitSeconds `
+                -ConflictPolicy 'Overwrite' `
+                -DryRun:$DryRun `
+                -ShowProgress:$ShowProgress `
+                -Activity ("$Activity - $dotItem")
+            if ($res.Success) {
+                $stats.dotfilesBackedUp += $dotItem
+            }
+            else {
+                $stats.warnings += "Robocopy exit $($res.ExitCode) for dotfolder $dotItem"
+            }
+        }
+        else {
+            if ($DryRun) {
+                Write-WBLog "[DryRun] Would copy dotfile '$srcItem' -> '$destItem'" -Level DRYRUN
+                $stats.dotfilesBackedUp += $dotItem
+            }
+            else {
+                $parent = Split-Path -Path $destItem -Parent
+                Ensure-WBDirectory -Path $parent
+                Copy-Item -LiteralPath $srcItem -Destination $destItem -Force
+                Write-WBLog "Copied dotfile: $dotItem" -Level OK
+                $stats.dotfilesBackedUp += $dotItem
+            }
+        }
+    }
+
+    Write-WBLog '=== Finished User Data Backup ===' -Level OK
+    return $stats
+}
+
+function Restore-UserData {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Parameter(Mandatory = $true)]
+        [PSCustomObject]$Config,
+
+        [string[]]$SelectedFolders = $null,
+        [string[]]$SelectedDotfiles = $null,
+
+        [ValidateSet('Overwrite', 'SkipExisting', 'BackupBeforeOverwrite')]
+        [string]$ConflictPolicy = 'BackupBeforeOverwrite',
+
+        [string]$PreRestoreRoot = '',
+        [switch]$DryRun,
+        [switch]$ShowProgress,
+        [string]$Activity = 'UserData'
+    )
+
+    Write-WBLog '=== Starting User Data Restore ===' -Level INFO
+    $srcRoot = Join-Path -Path $BackupDir -ChildPath 'user-data'
+    if (-not (Test-Path -LiteralPath $srcRoot)) {
+        Write-WBLog "No user-data folder found in backup '$BackupDir', skipping." -Level WARN
+        return
+    }
+
+    $foldersSrc = Join-Path -Path $srcRoot -ChildPath 'folders'
+    if (Test-Path -LiteralPath $foldersSrc) {
+        $dirs = Get-ChildItem -LiteralPath $foldersSrc -Directory -ErrorAction SilentlyContinue
+        foreach ($dir in $dirs) {
+            Test-WBCancelled
+            if ($null -ne $SelectedFolders -and ($SelectedFolders -notcontains $dir.Name)) { continue }
+            $targetPath = Resolve-KnownFolderPath -FolderName $dir.Name
+            $preDir = if ($PreRestoreRoot) { Join-Path -Path $PreRestoreRoot -ChildPath "user-data\folders\$($dir.Name)" } else { '' }
+            Invoke-SafeRobocopy -Source $dir.FullName -Destination $targetPath `
+                -Threads $Config.robocopyThreads `
+                -Retries $Config.robocopyRetries `
+                -WaitSeconds $Config.robocopyWaitSeconds `
+                -ConflictPolicy $ConflictPolicy `
+                -PreRestoreBackupDir $preDir `
+                -DryRun:$DryRun `
+                -ShowProgress:$ShowProgress `
+                -Activity ("$Activity - $($dir.Name)") | Out-Null
+        }
+    }
+
+    $dotfilesSrc = Join-Path -Path $srcRoot -ChildPath 'dotfiles'
+    if (Test-Path -LiteralPath $dotfilesSrc) {
+        $rootLen = (Resolve-Path -LiteralPath $dotfilesSrc).Path.TrimEnd('\').Length
+        $files = Get-ChildItem -LiteralPath $dotfilesSrc -File -Recurse -ErrorAction SilentlyContinue
+        foreach ($file in $files) {
+            Test-WBCancelled
+            $relPath = $file.FullName.Substring($rootLen).TrimStart('\')
+
+            if ($null -ne $SelectedDotfiles) {
+                $matched = $false
+                foreach ($sel in $SelectedDotfiles) {
+                    if ($relPath.Equals($sel, [System.StringComparison]::OrdinalIgnoreCase) -or
+                        $relPath.StartsWith("$sel\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $matched = $true
+                        break
+                    }
+                }
+                if (-not $matched) { continue }
+            }
+
+            $targetFile = Join-Path -Path $env:USERPROFILE -ChildPath $relPath
+            $exists = Test-Path -LiteralPath $targetFile
+
+            if ($exists -and $ConflictPolicy -eq 'SkipExisting') {
+                Write-WBLog "Skipping existing dotfile: $relPath" -Level INFO
+                continue
+            }
+
+            if ($exists -and $ConflictPolicy -eq 'BackupBeforeOverwrite' -and $PreRestoreRoot) {
+                $backupFile = Join-Path -Path $PreRestoreRoot -ChildPath "user-data\dotfiles\$relPath"
+                if ($DryRun) {
+                    Write-WBLog "[DryRun] Would back up existing dotfile '$targetFile' -> '$backupFile'" -Level DRYRUN
+                }
+                else {
+                    Ensure-WBDirectory -Path (Split-Path -Path $backupFile -Parent)
+                    Copy-Item -LiteralPath $targetFile -Destination $backupFile -Force
+                }
+            }
+
+            if ($DryRun) {
+                Write-WBLog "[DryRun] Would restore dotfile '$relPath' -> '$targetFile'" -Level DRYRUN
+            }
+            else {
+                Ensure-WBDirectory -Path (Split-Path -Path $targetFile -Parent)
+                Copy-Item -LiteralPath $file.FullName -Destination $targetFile -Force
+                Write-WBLog "Restored dotfile: $relPath" -Level OK
+            }
+        }
+    }
+
+    Write-WBLog '=== Finished User Data Restore ===' -Level OK
+}
+
+function Get-AppDataScopePath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('Roaming', 'Local', 'LocalLow')]
+        [string]$Scope
+    )
+
+    switch ($Scope) {
+        'Roaming'  { return $env:APPDATA }
+        'Local'    { return $env:LOCALAPPDATA }
+        'LocalLow' { return (Join-Path -Path $env:USERPROFILE -ChildPath 'AppData\LocalLow') }
+    }
+}
+
+function Expand-ScopeExclusions {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ScopeRoot,
+
+        [string[]]$ExcludeDirs = @(),
+        [string[]]$ExtraExcludeDirs = @(),
+        [string]$ScopePrefix = ''
+    )
+
+    return (Resolve-ExcludeDirs -BaseRoot $ScopeRoot -ExcludeDirs $ExcludeDirs -ExtraExcludeDirs $ExtraExcludeDirs -ScopePrefix $ScopePrefix)
+}
+
+function Backup-AppData {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Parameter(Mandatory = $true)]
+        [PSCustomObject]$Config,
+
+        [string[]]$SelectedScopes = $null,
+        [string[]]$ExtraExcludeDirs = @(),
+        [string[]]$ExtraExcludeFiles = @(),
+        [switch]$DryRun,
+        [switch]$ShowProgress,
+        [string]$Activity = 'AppData'
+    )
+
+    Write-WBLog '=== Starting AppData Backup ===' -Level INFO
+    $destRoot = Join-Path -Path $BackupDir -ChildPath 'appdata'
+
+    $stats = [ordered]@{
+        scopesBackedUp = @()
+        warnings       = @()
+    }
+
+    $allExcludeFiles = @()
+    if ($Config.appDataExcludeFiles) { $allExcludeFiles += @($Config.appDataExcludeFiles) }
+    if ($ExtraExcludeFiles) { $allExcludeFiles += @($ExtraExcludeFiles) }
+
+    $scopesToRun = if ($null -ne $SelectedScopes) { @($SelectedScopes) } else { @($Config.appDataScopes) }
+
+    foreach ($scope in $scopesToRun) {
+        Test-WBCancelled
+        $srcPath = Get-AppDataScopePath -Scope $scope
+        if (-not (Test-Path -LiteralPath $srcPath)) {
+            Write-WBLog "AppData scope '$scope' not found at '$srcPath', skipping." -Level WARN
+            continue
+        }
+
+        $targetDir = Join-Path -Path $destRoot -ChildPath $scope
+        $excludeDirs = Expand-ScopeExclusions -ScopeRoot $srcPath `
+            -ExcludeDirs $Config.appDataExcludeDirs `
+            -ExtraExcludeDirs $ExtraExcludeDirs `
+            -ScopePrefix $scope
+
+        $res = Invoke-SafeRobocopy -Source $srcPath -Destination $targetDir `
+            -ExcludeDirs $excludeDirs `
+            -ExcludeFiles $allExcludeFiles `
+            -Threads $Config.robocopyThreads `
+            -Retries $Config.robocopyRetries `
+            -WaitSeconds $Config.robocopyWaitSeconds `
+            -ConflictPolicy 'Overwrite' `
+            -DryRun:$DryRun `
+            -ShowProgress:$ShowProgress `
+            -Activity ("$Activity - $scope")
+
+        if ($res.Success) {
+            $stats.scopesBackedUp += $scope
+        }
+        else {
+            $stats.warnings += "Robocopy exit $($res.ExitCode) for AppData\$scope (locked files are common in AppData)"
+        }
+    }
+
+    Write-WBLog '=== Finished AppData Backup ===' -Level OK
+    return $stats
+}
+
+function Restore-AppData {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Parameter(Mandatory = $true)]
+        [PSCustomObject]$Config,
+
+        [string[]]$SelectedScopes = $null,
+
+        [ValidateSet('Overwrite', 'SkipExisting', 'BackupBeforeOverwrite')]
+        [string]$ConflictPolicy = 'BackupBeforeOverwrite',
+
+        [string]$PreRestoreRoot = '',
+        [switch]$DryRun,
+        [switch]$ShowProgress,
+        [string]$Activity = 'AppData'
+    )
+
+    Write-WBLog '=== Starting AppData Restore ===' -Level INFO
+    $srcRoot = Join-Path -Path $BackupDir -ChildPath 'appdata'
+    if (-not (Test-Path -LiteralPath $srcRoot)) {
+        Write-WBLog "No appdata folder found in backup '$BackupDir', skipping." -Level WARN
+        return
+    }
+
+    $scopesToRun = if ($null -ne $SelectedScopes) { @($SelectedScopes) } else { @('Roaming', 'Local', 'LocalLow') }
+
+    foreach ($scope in $scopesToRun) {
+        Test-WBCancelled
+        $srcScope = Join-Path -Path $srcRoot -ChildPath $scope
+        if (-not (Test-Path -LiteralPath $srcScope)) { continue }
+
+        $targetScope = Get-AppDataScopePath -Scope $scope
+        $preDir = if ($PreRestoreRoot) { Join-Path -Path $PreRestoreRoot -ChildPath "appdata\$scope" } else { '' }
+
+        Invoke-SafeRobocopy -Source $srcScope -Destination $targetScope `
+            -Threads $Config.robocopyThreads `
+            -Retries $Config.robocopyRetries `
+            -WaitSeconds $Config.robocopyWaitSeconds `
+            -ConflictPolicy $ConflictPolicy `
+            -PreRestoreBackupDir $preDir `
+            -DryRun:$DryRun `
+            -ShowProgress:$ShowProgress `
+            -Activity ("$Activity - $scope") | Out-Null
+    }
+
+    Write-WBLog '=== Finished AppData Restore ===' -Level OK
+}
+
+function Get-InstalledBrowserDefinitions {
+    [CmdletBinding()]
+    param()
+
+    return @(
+        [PSCustomObject]@{ Name = 'Chrome';    Engine = 'Chromium'; Process = 'chrome';    Path = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data') }
+        [PSCustomObject]@{ Name = 'Edge';      Engine = 'Chromium'; Process = 'msedge';    Path = (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data') }
+        [PSCustomObject]@{ Name = 'Brave';     Engine = 'Chromium'; Process = 'brave';     Path = (Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\User Data') }
+        [PSCustomObject]@{ Name = 'Vivaldi';   Engine = 'Chromium'; Process = 'vivaldi';   Path = (Join-Path $env:LOCALAPPDATA 'Vivaldi\User Data') }
+        [PSCustomObject]@{ Name = 'Opera';     Engine = 'Chromium'; Process = 'opera';     Path = (Join-Path $env:APPDATA 'Opera Software\Opera Stable') }
+        [PSCustomObject]@{ Name = 'OperaGX';   Engine = 'Chromium'; Process = 'opera';     Path = (Join-Path $env:APPDATA 'Opera Software\Opera GX Stable') }
+        [PSCustomObject]@{ Name = 'Firefox';   Engine = 'Gecko';    Process = 'firefox';   Path = (Join-Path $env:APPDATA 'Mozilla\Firefox') }
+        [PSCustomObject]@{ Name = 'LibreWolf'; Engine = 'Gecko';    Process = 'librewolf'; Path = (Join-Path $env:APPDATA 'LibreWolf') }
+        [PSCustomObject]@{ Name = 'Zen';       Engine = 'Gecko';    Process = 'zen';       Path = (Join-Path $env:APPDATA 'zen') }
+    )
+}
+
+function Get-RunningBrowserProcesses {
+    [CmdletBinding()]
+    param(
+        [string[]]$BrowserNames = $null
+    )
+
+    $defs = Get-InstalledBrowserDefinitions
+    if ($null -ne $BrowserNames) {
+        $defs = @($defs | Where-Object { $BrowserNames -contains $_.Name })
+    }
+    $running = @()
+    foreach ($d in $defs) {
+        if (Get-Process -Name $d.Process -ErrorAction SilentlyContinue) {
+            if ($running -notcontains $d.Process) {
+                $running += $d.Process
+            }
+        }
+    }
+    return $running
+}
+
+function Backup-BrowserData {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Parameter(Mandatory = $true)]
+        [PSCustomObject]$Config,
+
+        [string[]]$SelectedBrowsers = $null,
+        [switch]$CloseRunningBrowsers,
+        [switch]$DryRun,
+        [switch]$ShowProgress,
+        [string]$Activity = 'BrowserData'
+    )
+
+    Write-WBLog '=== Starting Browser Data Backup ===' -Level INFO
+    $destRoot = Join-Path -Path $BackupDir -ChildPath 'browsers'
+    $allDefs = Get-InstalledBrowserDefinitions
+    $detected = @($allDefs | Where-Object { Test-Path -LiteralPath $_.Path })
+    if ($null -ne $SelectedBrowsers) {
+        $detected = @($detected | Where-Object { $SelectedBrowsers -contains $_.Name })
+    }
+
+    $stats = [ordered]@{
+        browsersBackedUp = @()
+        chromiumDetected = $false
+        warnings         = @()
+    }
+
+    if ($detected.Count -eq 0) {
+        Write-WBLog 'No selected browser profile directories were detected.' -Level WARN
+        return $stats
+    }
+
+    Write-WBLog "Selected browsers: $(($detected | Select-Object -ExpandProperty Name) -join ', ')" -Level INFO
+
+    if ($CloseRunningBrowsers -and -not $DryRun) {
+        $runningProcs = Get-RunningBrowserProcesses -BrowserNames @($detected | Select-Object -ExpandProperty Name)
+        if ($runningProcs.Count -gt 0) {
+            foreach ($pName in $runningProcs) {
+                Write-WBLog "Closing browser process: $pName" -Level INFO
+                Get-Process -Name $pName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Seconds 2
+        }
+    }
+
+    foreach ($browser in $detected) {
+        Test-WBCancelled
+        $targetDir = Join-Path -Path $destRoot -ChildPath $browser.Name
+        if ($browser.Engine -eq 'Chromium') {
+            $stats.chromiumDetected = $true
+        }
+
+        $res = Invoke-SafeRobocopy -Source $browser.Path -Destination $targetDir `
+            -ExcludeDirs $Config.browserCacheExcludeDirs `
+            -ExcludeFiles $Config.browserCacheExcludeFiles `
+            -Threads $Config.robocopyThreads `
+            -Retries $Config.robocopyRetries `
+            -WaitSeconds $Config.robocopyWaitSeconds `
+            -ConflictPolicy 'Overwrite' `
+            -DryRun:$DryRun `
+            -ShowProgress:$ShowProgress `
+            -Activity ("$Activity - $($browser.Name)")
+
+        if ($res.Success) {
+            $stats.browsersBackedUp += $browser.Name
+        }
+        else {
+            $stats.warnings += "Robocopy exit $($res.ExitCode) for browser $($browser.Name)"
+        }
+    }
+
+    if ($stats.chromiumDetected) {
+        Write-WBLog 'NOTE (Chromium Browsers): Saved passwords & cookies are DPAPI-encrypted to this Windows user/PC. For a clean OS reinstall or new PC, also enable browser Sync or export passwords to CSV before wiping.' -Level WARN
+    }
+
+    Write-WBLog '=== Finished Browser Data Backup ===' -Level OK
+    return $stats
+}
+
+function Restore-BrowserData {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Parameter(Mandatory = $true)]
+        [PSCustomObject]$Config,
+
+        [PSCustomObject]$Manifest = $null,
+        [string[]]$SelectedBrowsers = $null,
+        [switch]$CloseRunningBrowsers,
+
+        [ValidateSet('Overwrite', 'SkipExisting', 'BackupBeforeOverwrite')]
+        [string]$ConflictPolicy = 'BackupBeforeOverwrite',
+
+        [string]$PreRestoreRoot = '',
+        [switch]$DryRun,
+        [switch]$ShowProgress,
+        [string]$Activity = 'BrowserData'
+    )
+
+    Write-WBLog '=== Starting Browser Data Restore ===' -Level INFO
+    $srcRoot = Join-Path -Path $BackupDir -ChildPath 'browsers'
+    if (-not (Test-Path -LiteralPath $srcRoot)) {
+        Write-WBLog "No browsers folder found in backup '$BackupDir', skipping." -Level WARN
+        return
+    }
+
+    $allDefs = Get-InstalledBrowserDefinitions
+    $defMap = @{}
+    foreach ($d in $allDefs) { $defMap[$d.Name] = $d }
+
+    $backedUpDirs = Get-ChildItem -LiteralPath $srcRoot -Directory -ErrorAction SilentlyContinue
+    $toRestore = @()
+    foreach ($dir in $backedUpDirs) {
+        if ($null -ne $SelectedBrowsers -and ($SelectedBrowsers -notcontains $dir.Name)) { continue }
+        if ($defMap.ContainsKey($dir.Name)) {
+            $toRestore += $defMap[$dir.Name]
+        }
+    }
+
+    if ($toRestore.Count -eq 0) {
+        Write-WBLog 'No recognized/selected browser folders to restore.' -Level WARN
+        return
+    }
+
+    if ($Manifest -and $Manifest.source) {
+        $ctx = Get-CurrentUserContext
+        $isDifferentMachine = ($Manifest.source.UserSID -ne $ctx.UserSID) -or ($Manifest.source.ComputerName -ne $ctx.ComputerName)
+        $hasChromium = @($toRestore | Where-Object { $_.Engine -eq 'Chromium' }).Count -gt 0
+        if ($isDifferentMachine -and $hasChromium) {
+            Write-WBLog 'CROSS-PC / NEW OS DETECTED: Bookmarks, history, extensions, and settings will restore for Chromium browsers, but Windows DPAPI prevents decrypting saved passwords/cookies from a different OS install. Import your password CSV or sign into browser Sync after restore.' -Level WARN
+        }
+    }
+
+    if ($CloseRunningBrowsers -and -not $DryRun) {
+        $runningProcs = Get-RunningBrowserProcesses -BrowserNames @($toRestore | Select-Object -ExpandProperty Name)
+        if ($runningProcs.Count -gt 0) {
+            foreach ($pName in $runningProcs) {
+                Write-WBLog "Closing browser process: $pName" -Level INFO
+                Get-Process -Name $pName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Seconds 2
+        }
+    }
+
+    foreach ($browser in $toRestore) {
+        Test-WBCancelled
+        $srcDir = Join-Path -Path $srcRoot -ChildPath $browser.Name
+        $preDir = if ($PreRestoreRoot) { Join-Path -Path $PreRestoreRoot -ChildPath "browsers\$($browser.Name)" } else { '' }
+
+        Invoke-SafeRobocopy -Source $srcDir -Destination $browser.Path `
+            -Threads $Config.robocopyThreads `
+            -Retries $Config.robocopyRetries `
+            -WaitSeconds $Config.robocopyWaitSeconds `
+            -ConflictPolicy $ConflictPolicy `
+            -PreRestoreBackupDir $preDir `
+            -DryRun:$DryRun `
+            -ShowProgress:$ShowProgress `
+            -Activity ("$Activity - $($browser.Name)") | Out-Null
+    }
+
+    Write-WBLog '=== Finished Browser Data Restore ===' -Level OK
+}
+
+function Initialize-CredManagerType {
+    [CmdletBinding()]
+    param()
+    if (-not ([System.Management.Automation.PSTypeName]'WinBackupNative.CredManager').Type) {
+        $credManagerSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace WinBackupNative
+{
+    public class GenericCredentialItem
+    {
+        public string TargetName { get; set; }
+        public string UserName { get; set; }
+        public string Comment { get; set; }
+        public uint Persist { get; set; }
+        public string BlobBase64 { get; set; }
+    }
+
+    public static class CredManager
+    {
+        private const uint CRED_TYPE_GENERIC = 1;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct CREDENTIAL
+        {
+            public uint Flags;
+            public uint Type;
+            public string TargetName;
+            public string Comment;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+            public uint CredentialBlobSize;
+            public IntPtr CredentialBlob;
+            public uint Persist;
+            public uint AttributeCount;
+            public IntPtr Attributes;
+            public string TargetAlias;
+            public string UserName;
+        }
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CredEnumerateW(string filter, uint flag, out uint count, out IntPtr pCredentials);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CredWriteW([In] ref CREDENTIAL userCredential, [In] uint flags);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CredReadW(string target, uint type, uint reservedFlag, out IntPtr credentialPtr);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern void CredFree([In] IntPtr cred);
+
+        public static List<GenericCredentialItem> EnumerateGenericCredentials()
+        {
+            var results = new List<GenericCredentialItem>();
+            uint count = 0;
+            IntPtr pCredentials = IntPtr.Zero;
+
+            if (!CredEnumerateW(null, 0, out count, out pCredentials))
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err == 1168) return results;
+                throw new System.ComponentModel.Win32Exception(err, "CredEnumerateW failed.");
+            }
+
+            try
+            {
+                int ptrSize = IntPtr.Size;
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr credPtr = Marshal.ReadIntPtr(pCredentials, i * ptrSize);
+                    CREDENTIAL cred = (CREDENTIAL)Marshal.PtrToStructure(credPtr, typeof(CREDENTIAL));
+
+                    if (cred.Type != CRED_TYPE_GENERIC)
+                    {
+                        continue;
+                    }
+
+                    string blobB64 = "";
+                    if (cred.CredentialBlob != IntPtr.Zero && cred.CredentialBlobSize > 0)
+                    {
+                        byte[] blobBytes = new byte[cred.CredentialBlobSize];
+                        Marshal.Copy(cred.CredentialBlob, blobBytes, 0, (int)cred.CredentialBlobSize);
+                        blobB64 = Convert.ToBase64String(blobBytes);
+                    }
+
+                    results.Add(new GenericCredentialItem
+                    {
+                        TargetName = cred.TargetName ?? "",
+                        UserName = cred.UserName ?? "",
+                        Comment = cred.Comment ?? "",
+                        Persist = cred.Persist,
+                        BlobBase64 = blobB64
+                    });
+                }
+            }
+            finally
+            {
+                if (pCredentials != IntPtr.Zero)
+                {
+                    CredFree(pCredentials);
+                }
+            }
+
+            return results;
+        }
+
+        public static bool CredentialExists(string targetName)
+        {
+            IntPtr pCred = IntPtr.Zero;
+            if (CredReadW(targetName, CRED_TYPE_GENERIC, 0, out pCred))
+            {
+                if (pCred != IntPtr.Zero) CredFree(pCred);
+                return true;
+            }
+            return false;
+        }
+
+        public static void WriteGenericCredential(string targetName, string userName, string comment, uint persist, string blobBase64)
+        {
+            byte[] blobBytes = string.IsNullOrEmpty(blobBase64) ? new byte[0] : Convert.FromBase64String(blobBase64);
+            IntPtr blobPtr = IntPtr.Zero;
+
+            try
+            {
+                if (blobBytes.Length > 0)
+                {
+                    blobPtr = Marshal.AllocCoTaskMem(blobBytes.Length);
+                    Marshal.Copy(blobBytes, 0, blobPtr, blobBytes.Length);
+                }
+
+                CREDENTIAL cred = new CREDENTIAL
+                {
+                    Flags = 0,
+                    Type = CRED_TYPE_GENERIC,
+                    TargetName = targetName,
+                    Comment = string.IsNullOrEmpty(comment) ? null : comment,
+                    CredentialBlobSize = (uint)blobBytes.Length,
+                    CredentialBlob = blobPtr,
+                    Persist = persist == 0 ? 2u : persist,
+                    AttributeCount = 0,
+                    Attributes = IntPtr.Zero,
+                    TargetAlias = null,
+                    UserName = string.IsNullOrEmpty(userName) ? null : userName
+                };
+
+                if (!CredWriteW(ref cred, 0))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new System.ComponentModel.Win32Exception(err, "CredWriteW failed for target: " + targetName);
+                }
+            }
+            finally
+            {
+                if (blobPtr != IntPtr.Zero)
+                {
+                    Marshal.FreeCoTaskMem(blobPtr);
+                }
+            }
+        }
+    }
+}
+'@
+        Add-Type -TypeDefinition $credManagerSource -Language CSharp
+    }
+}
+
+function Backup-WindowsCredentials {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Security.SecureString]$EncryptionPassword = $null,
+        [switch]$DryRun
+    )
+
+    Write-WBLog '=== Starting Windows Credentials Backup ===' -Level INFO
+    Initialize-CredManagerType
+
+    $destRoot = Join-Path -Path $BackupDir -ChildPath 'credentials'
+    $stats = [ordered]@{
+        genericCount = 0
+        encrypted    = ($null -ne $EncryptionPassword)
+        warnings     = @()
+    }
+
+    try {
+        $items = [WinBackupNative.CredManager]::EnumerateGenericCredentials()
+        $stats.genericCount = $items.Count
+        Write-WBLog "Found $($items.Count) Generic Windows Credential(s)." -Level INFO
+
+        if ($DryRun) {
+            Write-WBLog "[DryRun] Would export $($items.Count) Generic Credential(s) and cmdkey/vaultcmd inventory to '$destRoot'." -Level DRYRUN
+            return $stats
+        }
+
+        Ensure-WBDirectory -Path $destRoot
+
+        $payloadObj = [ordered]@{
+            exportedAt  = (Get-Date -Format 'o')
+            sourceUser  = $env:USERNAME
+            sourceHost  = $env:COMPUTERNAME
+            credentials = @($items | ForEach-Object {
+                [ordered]@{
+                    TargetName = $_.TargetName
+                    UserName   = $_.UserName
+                    Comment    = $_.Comment
+                    Persist    = $_.Persist
+                    BlobBase64 = $_.BlobBase64
+                }
+            })
+        }
+        $jsonPayload = $payloadObj | ConvertTo-Json -Depth 6
+
+        if ($EncryptionPassword) {
+            $encPath = Join-Path -Path $destRoot -ChildPath 'generic-credentials.enc'
+            Protect-StringToFile -PlainText $jsonPayload -OutputPath $encPath -Password $EncryptionPassword
+            Write-WBLog "Saved encrypted Generic Credentials: $encPath" -Level OK
+        }
+        else {
+            $plainPath = Join-Path -Path $destRoot -ChildPath 'generic-credentials.json'
+            Set-Content -LiteralPath $plainPath -Value $jsonPayload -Encoding UTF8
+            Write-WBLog "Saved UNENCRYPTED Generic Credentials (keep this backup secure!): $plainPath" -Level WARN
+        }
+
+        $invLines = New-Object System.Collections.Generic.List[string]
+        $invLines.Add("=== Windows Credentials Inventory ($(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) ===")
+        $invLines.Add('')
+        $invLines.Add('--- cmdkey /list ---')
+        try {
+            $cmdkeyOut = & cmdkey.exe /list 2>&1
+            foreach ($line in $cmdkeyOut) { $invLines.Add([string]$line) }
+        }
+        catch {
+            $invLines.Add("cmdkey failed: $($_.Exception.Message)")
+        }
+
+        $invLines.Add('')
+        $invLines.Add('--- vaultcmd /listcreds:"Windows Credentials" ---')
+        try {
+            $vaultWin = & vaultcmd.exe /listcreds:"Windows Credentials" 2>&1
+            foreach ($line in $vaultWin) { $invLines.Add([string]$line) }
+        }
+        catch {
+            $invLines.Add("vaultcmd (Windows Credentials) failed: $($_.Exception.Message)")
+        }
+
+        $invLines.Add('')
+        $invLines.Add('--- vaultcmd /listcreds:"Web Credentials" ---')
+        try {
+            $vaultWeb = & vaultcmd.exe /listcreds:"Web Credentials" 2>&1
+            foreach ($line in $vaultWeb) { $invLines.Add([string]$line) }
+        }
+        catch {
+            $invLines.Add("vaultcmd (Web Credentials) failed: $($_.Exception.Message)")
+        }
+
+        $invPath = Join-Path -Path $destRoot -ChildPath 'inventory.txt'
+        Set-Content -LiteralPath $invPath -Value $invLines -Encoding UTF8
+        Write-WBLog "Saved credential inventory: $invPath" -Level OK
+    }
+    catch {
+        Write-WBLog "Windows Credentials backup failed: $($_.Exception.Message)" -Level ERROR
+        $stats.warnings += $_.Exception.Message
+    }
+
+    Write-WBLog '=== Finished Windows Credentials Backup ===' -Level OK
+    return $stats
+}
+
+function Restore-WindowsCredentials {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Security.SecureString]$EncryptionPassword = $null,
+
+        [ValidateSet('Overwrite', 'SkipExisting', 'BackupBeforeOverwrite')]
+        [string]$ConflictPolicy = 'BackupBeforeOverwrite',
+
+        [switch]$DryRun
+    )
+
+    Write-WBLog '=== Starting Windows Credentials Restore ===' -Level INFO
+    Initialize-CredManagerType
+
+    $srcRoot = Join-Path -Path $BackupDir -ChildPath 'credentials'
+    $encPath = Join-Path -Path $srcRoot -ChildPath 'generic-credentials.enc'
+    $plainPath = Join-Path -Path $srcRoot -ChildPath 'generic-credentials.json'
+
+    $jsonText = $null
+    if (Test-Path -LiteralPath $encPath) {
+        if (-not $EncryptionPassword) {
+            throw 'Encryption password is required to restore encrypted Windows Credentials.'
+        }
+        $jsonText = Unprotect-StringFromFile -InputPath $encPath -Password $EncryptionPassword
+    }
+    elseif (Test-Path -LiteralPath $plainPath) {
+        $jsonText = Get-Content -LiteralPath $plainPath -Raw -Encoding UTF8
+    }
+    else {
+        Write-WBLog "No backed-up credentials file found in '$srcRoot', skipping." -Level WARN
+        return
+    }
+
+    $data = $jsonText | ConvertFrom-Json
+    $creds = @($data.credentials)
+    Write-WBLog "Loaded $($creds.Count) Generic Credential(s) from backup." -Level INFO
+
+    $restored = 0
+    $skipped = 0
+    foreach ($cred in $creds) {
+        Test-WBCancelled
+        if ([string]::IsNullOrWhiteSpace($cred.TargetName)) { continue }
+
+        $exists = [WinBackupNative.CredManager]::CredentialExists($cred.TargetName)
+        if ($exists -and $ConflictPolicy -eq 'SkipExisting') {
+            Write-WBLog "Skipping existing credential: $($cred.TargetName)" -Level INFO
+            $skipped++
+            continue
+        }
+
+        if ($DryRun) {
+            $action = if ($exists) { 'overwrite' } else { 'create' }
+            Write-WBLog "[DryRun] Would $action credential: $($cred.TargetName) (User: $($cred.UserName))" -Level DRYRUN
+            $restored++
+            continue
+        }
+
+        try {
+            [WinBackupNative.CredManager]::WriteGenericCredential(
+                [string]$cred.TargetName,
+                [string]$cred.UserName,
+                [string]$cred.Comment,
+                [uint32]$cred.Persist,
+                [string]$cred.BlobBase64
+            )
+            $restored++
+        }
+        catch {
+            Write-WBLog "Failed to restore credential '$($cred.TargetName)': $($_.Exception.Message)" -Level WARN
+        }
+    }
+
+    Write-WBLog "Credentials restore complete: $restored restored, $skipped skipped." -Level OK
+    Write-WBLog 'Note: Windows Vault / Web Credentials cannot be imported automatically; see credentials\inventory.txt for reference.' -Level INFO
+    Write-WBLog '=== Finished Windows Credentials Restore ===' -Level OK
+}
+
+function Test-WlanServiceAvailable {
+    [CmdletBinding()]
+    param()
+    $svc = Get-Service -Name 'WlanSvc' -ErrorAction SilentlyContinue
+    return ($null -ne $svc -and $svc.Status -eq 'Running')
+}
+
+function Backup-WifiProfiles {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Security.SecureString]$EncryptionPassword = $null,
+        [switch]$DryRun
+    )
+
+    Write-WBLog '=== Starting Wi-Fi Profiles Backup ===' -Level INFO
+    $stats = [ordered]@{
+        profileCount = 0
+        encrypted    = ($null -ne $EncryptionPassword)
+        warnings     = @()
+    }
+
+    if (-not (Test-WlanServiceAvailable)) {
+        Write-WBLog 'WLAN AutoConfig service (WlanSvc) is not running or no Wi-Fi adapter is present. Skipping Wi-Fi backup.' -Level WARN
+        $stats.warnings += 'WlanSvc not running'
+        return $stats
+    }
+
+    $destRoot = Join-Path -Path $BackupDir -ChildPath 'wifi'
+    if ($DryRun) {
+        $listOut = & netsh.exe wlan show profiles 2>&1
+        $count = @($listOut | Select-String -Pattern 'All User Profile\s*:').Count
+        $stats.profileCount = $count
+        Write-WBLog "[DryRun] Would export $count Wi-Fi profile(s) to '$destRoot' (Encrypted: $($stats.encrypted))." -Level DRYRUN
+        return $stats
+    }
+
+    $tempDir = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("WinBackup_Wifi_" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+
+    try {
+        $null = & netsh.exe wlan export profile folder="$tempDir" key=clear 2>&1
+        $xmlFiles = @(Get-ChildItem -LiteralPath $tempDir -Filter '*.xml' -File -ErrorAction SilentlyContinue)
+        $stats.profileCount = $xmlFiles.Count
+
+        if ($xmlFiles.Count -eq 0) {
+            Write-WBLog 'No saved Wi-Fi profiles found to export.' -Level INFO
+            return $stats
+        }
+
+        Ensure-WBDirectory -Path $destRoot
+
+        if ($EncryptionPassword) {
+            $bundle = [ordered]@{
+                exportedAt = (Get-Date -Format 'o')
+                profiles   = @()
+            }
+            foreach ($file in $xmlFiles) {
+                $bundle.profiles += [ordered]@{
+                    fileName = $file.Name
+                    xml      = (Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8)
+                }
+            }
+            $json = $bundle | ConvertTo-Json -Depth 5
+            $encPath = Join-Path -Path $destRoot -ChildPath 'profiles.enc'
+            Protect-StringToFile -PlainText $json -OutputPath $encPath -Password $EncryptionPassword
+            Write-WBLog "Exported and encrypted $($xmlFiles.Count) Wi-Fi profile(s) to '$encPath'." -Level OK
+        }
+        else {
+            foreach ($file in $xmlFiles) {
+                Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $destRoot $file.Name) -Force
+            }
+            Write-WBLog "Exported $($xmlFiles.Count) UNENCRYPTED Wi-Fi profile(s) (with plaintext keys!) to '$destRoot'." -Level WARN
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempDir) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Write-WBLog '=== Finished Wi-Fi Profiles Backup ===' -Level OK
+    return $stats
+}
+
+function Restore-WifiProfiles {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Security.SecureString]$EncryptionPassword = $null,
+        [switch]$DryRun
+    )
+
+    Write-WBLog '=== Starting Wi-Fi Profiles Restore ===' -Level INFO
+
+    if (-not (Test-WlanServiceAvailable)) {
+        Write-WBLog 'WLAN AutoConfig service (WlanSvc) is not running on this machine. Skipping Wi-Fi restore.' -Level WARN
+        return
+    }
+
+    $srcRoot = Join-Path -Path $BackupDir -ChildPath 'wifi'
+    $encPath = Join-Path -Path $srcRoot -ChildPath 'profiles.enc'
+    $tempDir = $null
+
+    try {
+        $xmlPaths = New-Object System.Collections.Generic.List[string]
+
+        if (Test-Path -LiteralPath $encPath) {
+            if (-not $EncryptionPassword) {
+                throw 'Encryption password is required to restore encrypted Wi-Fi profiles.'
+            }
+            $json = Unprotect-StringFromFile -InputPath $encPath -Password $EncryptionPassword
+            $bundle = $json | ConvertFrom-Json
+            $profiles = @($bundle.profiles)
+
+            if ($DryRun) {
+                Write-WBLog "[DryRun] Would restore $($profiles.Count) encrypted Wi-Fi profile(s)." -Level DRYRUN
+                foreach ($p in $profiles) {
+                    Write-WBLog "[DryRun]   - $($p.fileName)" -Level DRYRUN
+                }
+                return
+            }
+
+            $tempDir = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("WinBackup_WifiRestore_" + [Guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+
+            foreach ($p in $profiles) {
+                $outFile = Join-Path -Path $tempDir -ChildPath $p.fileName
+                Set-Content -LiteralPath $outFile -Value $p.xml -Encoding UTF8
+                $xmlPaths.Add($outFile)
+            }
+        }
+        elseif (Test-Path -LiteralPath $srcRoot) {
+            $rawXmls = @(Get-ChildItem -LiteralPath $srcRoot -Filter '*.xml' -File -ErrorAction SilentlyContinue)
+            foreach ($f in $rawXmls) { $xmlPaths.Add($f.FullName) }
+        }
+        else {
+            Write-WBLog "No wifi folder found in backup '$BackupDir', skipping." -Level WARN
+            return
+        }
+
+        if ($xmlPaths.Count -eq 0) {
+            Write-WBLog 'No Wi-Fi profile XML files found to restore.' -Level WARN
+            return
+        }
+
+        $restored = 0
+        foreach ($xmlPath in $xmlPaths) {
+            Test-WBCancelled
+            $name = Split-Path -Path $xmlPath -Leaf
+            if ($DryRun) {
+                Write-WBLog "[DryRun] Would import Wi-Fi profile: $name" -Level DRYRUN
+                $restored++
+                continue
+            }
+
+            $out = & netsh.exe wlan add profile filename="$xmlPath" user=all 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                Write-WBLog "Imported Wi-Fi profile: $name" -Level OK
+                $restored++
+            }
+            else {
+                Write-WBLog "Failed to import Wi-Fi profile '$name': $($out -join ' ')" -Level WARN
+            }
+        }
+
+        Write-WBLog "Wi-Fi restore complete: $restored profile(s) processed." -Level OK
+    }
+    finally {
+        if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Write-WBLog '=== Finished Wi-Fi Profiles Restore ===' -Level OK
+}
+
+function Test-IsSteamGameEntry {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [PSObject]$RegistryItem
+    )
+
+    if ($RegistryItem.PSChildName -like 'Steam App *') {
+        return $true
+    }
+
+    $uninstallStr = if ($RegistryItem.UninstallString) { [string]$RegistryItem.UninstallString } else { '' }
+    if ($uninstallStr -match '(?i)steam://uninstall/') {
+        return $true
+    }
+
+    $installLoc = if ($RegistryItem.InstallLocation) { [string]$RegistryItem.InstallLocation } else { '' }
+    if ($installLoc -match '(?i)\\steamapps\\') {
+        return $true
+    }
+
+    return $false
+}
+
+function Get-Win32InstalledApps {
+    [CmdletBinding()]
+    param(
+        [switch]$ExcludeSteamGames
+    )
+
+    $regPaths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+
+    $apps = @()
+    $excludedSteamCount = 0
+    foreach ($path in $regPaths) {
+        $items = Get-ItemProperty -Path $path -ErrorAction SilentlyContinue
+        foreach ($item in $items) {
+            if ([string]::IsNullOrWhiteSpace($item.DisplayName)) { continue }
+            if ($item.SystemComponent -eq 1) { continue }
+            if ($ExcludeSteamGames -and (Test-IsSteamGameEntry -RegistryItem $item)) {
+                $excludedSteamCount++
+                continue
+            }
+
+            $apps += [PSCustomObject]@{
+                Name            = $item.DisplayName.Trim()
+                Version         = if ($item.DisplayVersion) { $item.DisplayVersion.Trim() } else { '' }
+                Publisher       = if ($item.Publisher) { $item.Publisher.Trim() } else { '' }
+                InstallDate     = if ($item.InstallDate) { $item.InstallDate } else { '' }
+                InstallLocation = if ($item.InstallLocation) { $item.InstallLocation } else { '' }
+                Scope           = if ($path -like 'HKCU:*') { 'User' } else { 'Machine' }
+            }
+        }
+    }
+
+    if ($ExcludeSteamGames -and $excludedSteamCount -gt 0) {
+        Write-WBLog "Excluded $excludedSteamCount Steam game(s) from Win32 installed apps list." -Level INFO
+    }
+
+    return ($apps | Sort-Object -Property Name, Version -Unique)
+}
+
+function Backup-InstalledApps {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [PSCustomObject]$Config = $null,
+
+        [switch]$DryRun
+    )
+
+    Write-WBLog '=== Starting Installed Apps Backup ===' -Level INFO
+    $destRoot = Join-Path -Path $BackupDir -ChildPath 'apps'
+
+    $excludeSteamGames = $false
+    if ($Config -and $Config.PSObject.Properties['excludeSteamGames']) {
+        $excludeSteamGames = [bool]$Config.excludeSteamGames
+    }
+
+    $stats = [ordered]@{
+        wingetExported = $false
+        win32Count     = 0
+        storeCount     = 0
+        scoopExported  = $false
+        chocoExported  = $false
+        warnings       = @()
+    }
+
+    if ($DryRun) {
+        $win32 = @(Get-Win32InstalledApps -ExcludeSteamGames:$excludeSteamGames)
+        $stats.win32Count = $win32.Count
+        Write-WBLog "[DryRun] Would export winget JSON, $($win32.Count) Win32 apps, Store apps, and summary Markdown to '$destRoot'." -Level DRYRUN
+        return $stats
+    }
+
+    Ensure-WBDirectory -Path $destRoot
+
+    $wingetCmd = Get-Command -Name 'winget.exe' -ErrorAction SilentlyContinue
+    if ($wingetCmd) {
+        $wingetFile = Join-Path -Path $destRoot -ChildPath 'winget-apps.json'
+        Write-WBLog 'Running winget export...' -Level INFO
+        $null = & winget.exe export -o $wingetFile --include-versions --accept-source-agreements 2>&1
+        if (Test-Path -LiteralPath $wingetFile) {
+            $stats.wingetExported = $true
+            Write-WBLog "Saved winget export: $wingetFile" -Level OK
+        }
+        else {
+            Write-WBLog 'winget export did not produce a file.' -Level WARN
+            $stats.warnings += 'winget export failed'
+        }
+    }
+    else {
+        Write-WBLog 'winget.exe not found; skipping winget export.' -Level WARN
+        $stats.warnings += 'winget not installed'
+    }
+
+    $win32Apps = @(Get-Win32InstalledApps -ExcludeSteamGames:$excludeSteamGames)
+    $stats.win32Count = $win32Apps.Count
+    $win32Csv = Join-Path -Path $destRoot -ChildPath 'installed-apps-win32.csv'
+    $win32Apps | Export-Csv -LiteralPath $win32Csv -NoTypeInformation -Encoding UTF8
+    Write-WBLog "Saved $($win32Apps.Count) Win32 app(s) to $win32Csv" -Level OK
+
+    $storeApps = @()
+    try {
+        $storeApps = @(Get-AppxPackage -ErrorAction Stop |
+            Where-Object { -not $_.IsFramework -and $_.SignatureKind -ne 'System' } |
+            Select-Object Name, Version, Publisher, PackageFamilyName |
+            Sort-Object -Property Name)
+        $stats.storeCount = $storeApps.Count
+        $storeCsv = Join-Path -Path $destRoot -ChildPath 'installed-apps-store.csv'
+        $storeApps | Export-Csv -LiteralPath $storeCsv -NoTypeInformation -Encoding UTF8
+        Write-WBLog "Saved $($storeApps.Count) Store AppX package(s) to $storeCsv" -Level OK
+    }
+    catch {
+        Write-WBLog "Could not enumerate AppX packages: $($_.Exception.Message)" -Level WARN
+        $stats.warnings += 'Get-AppxPackage failed'
+    }
+
+    $scoopCmd = Get-Command -Name 'scoop' -ErrorAction SilentlyContinue
+    if ($scoopCmd) {
+        try {
+            $scoopOut = & scoop export 2>&1
+            $scoopFile = Join-Path -Path $destRoot -ChildPath 'scoop-apps.json'
+            Set-Content -LiteralPath $scoopFile -Value ($scoopOut -join [Environment]::NewLine) -Encoding UTF8
+            $stats.scoopExported = $true
+            Write-WBLog "Saved Scoop export: $scoopFile" -Level OK
+        }
+        catch {
+            $stats.warnings += 'scoop export failed'
+        }
+    }
+
+    $chocoCmd = Get-Command -Name 'choco.exe' -ErrorAction SilentlyContinue
+    if ($chocoCmd) {
+        try {
+            $chocoOut = & choco.exe list --local-only 2>&1
+            $chocoFile = Join-Path -Path $destRoot -ChildPath 'choco-apps.txt'
+            Set-Content -LiteralPath $chocoFile -Value ($chocoOut -join [Environment]::NewLine) -Encoding UTF8
+            $stats.chocoExported = $true
+            Write-WBLog "Saved Chocolatey list: $chocoFile" -Level OK
+        }
+        catch {
+            $stats.warnings += 'choco export failed'
+        }
+    }
+
+    $md = New-Object System.Collections.Generic.List[string]
+    $md.Add("# Installed Apps Inventory ($($env:COMPUTERNAME))")
+    $md.Add('')
+    $md.Add("- **Exported**: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+    $md.Add("- **Winget Export**: $(if ($stats.wingetExported) { 'Yes (`winget-apps.json`)' } else { 'No' })")
+    $md.Add("- **Win32 Apps**: $($stats.win32Count)")
+    $md.Add("- **Microsoft Store Apps**: $($stats.storeCount)")
+    $md.Add("- **Scoop**: $(if ($stats.scoopExported) { 'Exported (`scoop-apps.json`)' } else { 'Not installed' })")
+    $md.Add("- **Chocolatey**: $(if ($stats.chocoExported) { 'Exported (`choco-apps.txt`)' } else { 'Not installed' })")
+    $md.Add('')
+    $md.Add('## Win32 Installed Applications')
+    $md.Add('')
+    $md.Add('| Name | Version | Publisher | Scope |')
+    $md.Add('| --- | --- | --- | --- |')
+    foreach ($app in $win32Apps) {
+        $n = ($app.Name -replace '\|', '\|')
+        $v = ($app.Version -replace '\|', '\|')
+        $p = ($app.Publisher -replace '\|', '\|')
+        $md.Add("| $n | $v | $p | $($app.Scope) |")
+    }
+
+    $mdPath = Join-Path -Path $destRoot -ChildPath 'installed-apps-summary.md'
+    Set-Content -LiteralPath $mdPath -Value $md -Encoding UTF8
+    Write-WBLog "Saved human-readable app summary: $mdPath" -Level OK
+
+    Write-WBLog '=== Finished Installed Apps Backup ===' -Level OK
+    return $stats
+}
+
+function Restore-InstalledApps {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [switch]$DryRun
+    )
+
+    Write-WBLog '=== Starting Installed Apps Restore ===' -Level INFO
+    $srcRoot = Join-Path -Path $BackupDir -ChildPath 'apps'
+    if (-not (Test-Path -LiteralPath $srcRoot)) {
+        Write-WBLog "No apps folder found in backup '$BackupDir', skipping." -Level WARN
+        return
+    }
+
+    $summaryPath = Join-Path -Path $srcRoot -ChildPath 'installed-apps-summary.md'
+    if (Test-Path -LiteralPath $summaryPath) {
+        Write-WBLog "Full installed apps reference list: $summaryPath" -Level INFO
+    }
+
+    $wingetFile = Join-Path -Path $srcRoot -ChildPath 'winget-apps.json'
+    if (-not (Test-Path -LiteralPath $wingetFile)) {
+        Write-WBLog 'No winget-apps.json found in backup. Use the CSV/Markdown inventory to reinstall apps manually.' -Level WARN
+        return
+    }
+
+    $wingetCmd = Get-Command -Name 'winget.exe' -ErrorAction SilentlyContinue
+    if (-not $wingetCmd) {
+        Write-WBLog 'winget.exe is not available on this system. Install App Installer or use installed-apps-summary.md.' -Level WARN
+        return
+    }
+
+    if ($DryRun) {
+        Write-WBLog "[DryRun] Would run: winget import -i `"$wingetFile`" --accept-package-agreements --accept-source-agreements --ignore-unavailable" -Level DRYRUN
+        return
+    }
+
+    Write-WBLog 'Running winget import (this may take several minutes)...' -Level INFO
+    & winget.exe import -i $wingetFile --accept-package-agreements --accept-source-agreements --ignore-unavailable 2>&1 | ForEach-Object {
+        $line = [string]$_
+        if (-not [string]::IsNullOrWhiteSpace($line)) {
+            $res = Format-WingetLogLine -RawLine $line
+            if (-not $res.Skip) {
+                if ($script:WBSyncHash -and $script:WBSyncHash.LogQueue) {
+                    $script:WBSyncHash.LogQueue.Enqueue($res.Text)
+                }
+            }
+        }
+    }
+    if ($LASTEXITCODE -eq 0) {
+        Write-WBLog 'winget import completed successfully.' -Level OK
+    }
+    else {
+        Write-WBLog "winget import exited with code $LASTEXITCODE (some packages may already be installed or unavailable)." -Level WARN
+    }
+
+    Write-WBLog '=== Finished Installed Apps Restore ===' -Level OK
+}
+
+function Get-WingetPackagesFromBackup {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$WingetJsonPath
+    )
+
+    if (-not (Test-Path -LiteralPath $WingetJsonPath)) {
+        return @()
+    }
+
+    $raw = Get-Content -LiteralPath $WingetJsonPath -Raw -Encoding UTF8
+    $json = $raw | ConvertFrom-Json
+    $results = New-Object System.Collections.Generic.List[object]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($src in @($json.Sources)) {
+        $srcName = if ($src.SourceDetails -and $src.SourceDetails.Name) { [string]$src.SourceDetails.Name } else { 'winget' }
+        foreach ($pkg in @($src.Packages)) {
+            $id = [string]$pkg.PackageIdentifier
+            if ([string]::IsNullOrWhiteSpace($id)) { continue }
+            if (-not $seen.Add($id)) { continue }
+            $ver = if ($pkg.PSObject.Properties['Version'] -and -not [string]::IsNullOrWhiteSpace($pkg.Version)) { [string]$pkg.Version } else { 'Latest' }
+            $displayName = ($id -split '\.')[-1]
+            $results.Add([PSCustomObject]@{
+                Name    = $displayName
+                Id      = $id
+                Version = $ver
+                Source  = $srcName
+                Manager = 'Winget'
+            })
+        }
+    }
+
+    return $results.ToArray()
+}
+
+function Invoke-WinBackupVerify {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir,
+
+        [Security.SecureString]$EncryptionPassword = $null
+    )
+
+    Write-WBLog "Verifying backup: $BackupDir" -Level INFO
+    $manifest = Read-BackupManifest -BackupDir $BackupDir
+
+    Write-WBLog "  Created At  : $($manifest.createdAt)" -Level INFO
+    Write-WBLog "  Source PC   : $($manifest.source.ComputerName) ($($manifest.source.OSCaption))" -Level INFO
+    Write-WBLog "  Source User : $($manifest.source.UserDomain)\$($manifest.source.UserName)" -Level INFO
+    Write-WBLog "  Categories  : $(($manifest.categories) -join ', ')" -Level INFO
+    Write-WBLog "  Encrypted   : $($manifest.encryptedSensitive)" -Level INFO
+
+    $checks = @(
+        @{ Cat = 'UserData';      Rel = 'user-data' }
+        @{ Cat = 'AppData';       Rel = 'appdata' }
+        @{ Cat = 'BrowserData';   Rel = 'browsers' }
+        @{ Cat = 'Credentials';   Rel = 'credentials' }
+        @{ Cat = 'WifiProfiles';  Rel = 'wifi' }
+        @{ Cat = 'InstalledApps'; Rel = 'apps' }
+    )
+
+    $allOk = $true
+    foreach ($chk in $checks) {
+        if ($manifest.categories -contains $chk.Cat) {
+            $full = Join-Path -Path $BackupDir -ChildPath $chk.Rel
+            if (Test-Path -LiteralPath $full) {
+                Write-WBLog ("  [OK]   {0,-14} -> {1}" -f $chk.Cat, $chk.Rel) -Level OK
+            }
+            else {
+                Write-WBLog ("  [WARN] {0,-14} -> folder '{1}' not found (may have been empty)" -f $chk.Cat, $chk.Rel) -Level WARN
+            }
+        }
+    }
+
+    $encCreds = Join-Path -Path $BackupDir -ChildPath 'credentials\generic-credentials.enc'
+    $encWifi  = Join-Path -Path $BackupDir -ChildPath 'wifi\profiles.enc'
+
+    if ((Test-Path -LiteralPath $encCreds) -or (Test-Path -LiteralPath $encWifi)) {
+        if ($null -eq $EncryptionPassword) {
+            Write-WBLog '  [INFO] Encrypted sensitive files present (password check skipped).' -Level INFO
+        }
+        else {
+            if (Test-Path -LiteralPath $encCreds) {
+                try {
+                    $null = Unprotect-StringFromFile -InputPath $encCreds -Password $EncryptionPassword
+                    Write-WBLog '  [OK]   Credentials decryption verified.' -Level OK
+                }
+                catch {
+                    Write-WBLog "  [FAIL] Credentials decryption failed: $($_.Exception.Message)" -Level ERROR
+                    $allOk = $false
+                }
+            }
+            if (Test-Path -LiteralPath $encWifi) {
+                try {
+                    $null = Unprotect-StringFromFile -InputPath $encWifi -Password $EncryptionPassword
+                    Write-WBLog '  [OK]   Wi-Fi profiles decryption verified.' -Level OK
+                }
+                catch {
+                    Write-WBLog "  [FAIL] Wi-Fi profiles decryption failed: $($_.Exception.Message)" -Level ERROR
+                    $allOk = $false
+                }
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        Success  = $allOk
+        Manifest = $manifest
+    }
+}
+
+#endregion
+
 if ($LoadFunctionsOnly) { return }
 
 #region Bootstrap & Pre-Flight Checks
@@ -983,6 +3503,15 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                                     <CheckBox Name="TplSteam" Content="Steam" Tag="Winget|Valve.Steam" Margin="0,0,0,5" Foreground="{StaticResource TextForeground}"/>
                                                     <CheckBox Name="TplEpic" Content="Epic Games Launcher" Tag="Winget|EpicGames.EpicGamesLauncher" Margin="0,0,0,5" Foreground="{StaticResource TextForeground}"/>
                                                     <CheckBox Name="TplGOG" Content="GOG Galaxy" Tag="Winget|GOG.Galaxy" Margin="0,0,0,5" Foreground="{StaticResource TextForeground}"/>
+                                                </StackPanel>
+                                            </Border>
+
+                                            <!-- Customization -->
+                                            <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,10">
+                                                <StackPanel>
+                                                    <TextBlock Text="Customization" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,8" Foreground="{StaticResource AccentColor}"/>
+                                                    <CheckBox Name="TplWinhance" Content="Winhance" Tag="Winget|memstechtips.Winhance" Margin="0,0,0,5" Foreground="{StaticResource TextForeground}"/>
+                                                    <CheckBox Name="TplExplorerPatcher" Content="ExplorerPatcher" Tag="Winget|valinet.ExplorerPatcher" Margin="0,0,0,5" Foreground="{StaticResource TextForeground}"/>
                                                 </StackPanel>
                                             </Border>
                                         </StackPanel>
@@ -1496,10 +4025,271 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                     </WrapPanel>
                                 </StackPanel>
                             </Border>
+
+                            <!-- Box 8 -->
+                            <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="10,0,0,15">
+                                <StackPanel>
+                                    <TextBlock Text="Boot &amp; Power" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,10"/>
+                                    <TextBlock Text="Toggle hibernation and Fast Startup. Turning both off deletes hiberfil.sys and frees disk space." TextWrapping="Wrap" Foreground="#AAAAAA" Margin="0,0,0,10" Height="35"/>
+                                    <CheckBox Name="ChkHibernate" Content="Hibernate (S4)" ToolTip="Saves the full system state to hiberfil.sys so the PC can resume without power. Required for Fast Startup." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
+                                    <CheckBox Name="ChkFastStartup" Content="Fast Startup (faster boot after shutdown)" ToolTip="Hibernates the kernel session on shutdown so the next boot is faster. Requires Hibernate and does not affect Restart." Margin="0,0,0,8" Foreground="{StaticResource TextForeground}"/>
+                                    <TextBlock Name="PowerBlockedWarning" Text="A hypervisor is running (Hyper-V, WSL2, Windows Sandbox or VBS / Memory Integrity). Windows cannot hibernate while it is active, so Fast Startup will not work until it is turned off." TextWrapping="Wrap" Foreground="#FFB74D" FontSize="11" Visibility="Collapsed" Margin="0,4,0,0"/>
+                                </StackPanel>
+                            </Border>
                         </UniformGrid>
                         
                     </StackPanel>
                 </ScrollViewer>
+            </TabItem>
+
+            <TabItem Name="BackupRestoreTab" Header="Backup &amp; Restore">
+                <Grid Margin="10">
+                    <TabControl Name="BackupRestoreSubTabs" Background="Transparent" BorderThickness="0">
+
+                        <!-- SUB-TAB 1: BACKUP -->
+                        <TabItem Name="BackupSubTab" Header="Backup">
+                            <Grid Margin="5,10,5,5">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <!-- Non-Admin Warning Banner -->
+                                <Border Name="BackupAdminWarning" Grid.Row="0" Background="#3B2E1E" BorderBrush="#FFB74D" BorderThickness="1" CornerRadius="4" Padding="10,6" Margin="0,0,0,8" Visibility="Collapsed">
+                                    <TextBlock Text="Running as Standard User: Backup is available, but Wi-Fi key export (netsh) may require Administrator privileges." Foreground="#FFB74D" FontSize="12" TextWrapping="Wrap"/>
+                                </Border>
+
+                                <!-- Destination Folder Row -->
+                                <Grid Grid.Row="1" Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Backup Destination:" VerticalAlignment="Center" Margin="0,0,10,0" FontWeight="SemiBold" Foreground="{StaticResource TextForeground}"/>
+                                    <TextBox Name="BackupDestTextBox" Grid.Column="1" VerticalContentAlignment="Center" Padding="6,4" Margin="0,0,8,0" ToolTip="Parent folder where WinBackup_&lt;PC&gt;_&lt;timestamp&gt; will be created (e.g. D:\WinBackups)."/>
+                                    <Button Name="BackupBrowseDestBtn" Grid.Column="2" Content="Browse..." Padding="14,5"/>
+                                </Grid>
+
+                                <!-- Selection Toolbar -->
+                                <DockPanel Grid.Row="2" Margin="0,0,0,6">
+                                    <TextBlock Text="Choose what to back up (expand categories to pick specific items):" VerticalAlignment="Center" Foreground="#AAAAAA" FontSize="12" DockPanel.Dock="Left"/>
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button Name="BackupSelectAllBtn" Content="Select All" Padding="10,3" Margin="0,0,6,0"/>
+                                        <Button Name="BackupSelectNoneBtn" Content="Select None" Padding="10,3" Margin="0,0,6,0"/>
+                                        <Button Name="BackupRefreshItemsBtn" Content="Refresh Detected" Padding="10,3"/>
+                                    </StackPanel>
+                                </DockPanel>
+
+                                <!-- Scrollable Category & Sub-Item Picker -->
+                                <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
+                                    <StackPanel>
+
+                                        <!-- 1. UserData -->
+                                        <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,8">
+                                            <StackPanel>
+                                                <DockPanel>
+                                                    <CheckBox Name="ChkBackupUserData" Content="User Data (Known Folders &amp; Dotfiles)" IsChecked="True" FontWeight="SemiBold" Foreground="{StaticResource TextForeground}" VerticalAlignment="Center"/>
+                                                    <TextBlock Text="Resolves OneDrive/redirected paths; excludes Steam game folders by default" Foreground="#999999" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                                </DockPanel>
+                                                <Expander Header="Choose Known Folders &amp; Dotfiles" IsExpanded="False" Margin="18,6,0,0" Foreground="#CCCCCC">
+                                                    <StackPanel Margin="6,6,0,2">
+                                                        <TextBlock Text="Known Folders:" FontWeight="SemiBold" FontSize="11" Foreground="#AAAAAA" Margin="0,0,0,4"/>
+                                                        <WrapPanel Name="BackupUserFoldersPanel" Margin="0,0,0,8"/>
+                                                        <TextBlock Text="User Dotfiles (%USERPROFILE%):" FontWeight="SemiBold" FontSize="11" Foreground="#AAAAAA" Margin="0,0,0,4"/>
+                                                        <WrapPanel Name="BackupUserDotfilesPanel"/>
+                                                    </StackPanel>
+                                                </Expander>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <!-- 2. AppData -->
+                                        <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,8">
+                                            <StackPanel>
+                                                <DockPanel>
+                                                    <CheckBox Name="ChkBackupAppData" Content="AppData (Roaming, Local, LocalLow)" IsChecked="True" FontWeight="SemiBold" Foreground="{StaticResource TextForeground}" VerticalAlignment="Center"/>
+                                                    <TextBlock Text="Smart exclusions for caches, temp files, dumps, and browser profiles" Foreground="#999999" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                                </DockPanel>
+                                                <Expander Header="Choose AppData Scopes" IsExpanded="False" Margin="18,6,0,0" Foreground="#CCCCCC">
+                                                    <WrapPanel Name="BackupAppDataScopesPanel" Margin="6,6,0,2"/>
+                                                </Expander>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <!-- 3. BrowserData -->
+                                        <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,8">
+                                            <StackPanel>
+                                                <DockPanel>
+                                                    <CheckBox Name="ChkBackupBrowserData" Content="Browser Data (Profiles, Bookmarks, Extensions)" IsChecked="True" FontWeight="SemiBold" Foreground="{StaticResource TextForeground}" VerticalAlignment="Center"/>
+                                                    <TextBlock Text="Prompts to close running browsers; excludes heavy caches" Foreground="#999999" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                                </DockPanel>
+                                                <Expander Header="Choose Detected Browsers" IsExpanded="False" Margin="18,6,0,0" Foreground="#CCCCCC">
+                                                    <StackPanel Margin="6,6,0,2">
+                                                        <WrapPanel Name="BackupBrowsersPanel"/>
+                                                        <TextBlock Name="BackupNoBrowsersText" Text="No supported browser profiles detected on this PC." Foreground="#999999" FontSize="11" Visibility="Collapsed"/>
+                                                    </StackPanel>
+                                                </Expander>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <!-- 4. Credentials -->
+                                        <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,8">
+                                            <DockPanel>
+                                                <CheckBox Name="ChkBackupCredentials" Content="Windows Generic Credentials &amp; Vault Inventory" IsChecked="True" FontWeight="SemiBold" Foreground="{StaticResource TextForeground}" VerticalAlignment="Center"/>
+                                                <TextBlock Text="Native Win32 CredEnumerateW export + cmdkey/vaultcmd inventory (encrypted when enabled)" Foreground="#999999" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                            </DockPanel>
+                                        </Border>
+
+                                        <!-- 5. WifiProfiles -->
+                                        <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,8">
+                                            <DockPanel>
+                                                <CheckBox Name="ChkBackupWifiProfiles" Content="Wi-Fi Profiles &amp; Keys" IsChecked="True" FontWeight="SemiBold" Foreground="{StaticResource TextForeground}" VerticalAlignment="Center"/>
+                                                <TextBlock Text="Exports saved wireless profiles via netsh (encrypted when enabled)" Foreground="#999999" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                            </DockPanel>
+                                        </Border>
+
+                                        <!-- 6. InstalledApps -->
+                                        <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,4">
+                                            <StackPanel>
+                                                <DockPanel>
+                                                    <CheckBox Name="ChkBackupInstalledApps" Content="Installed Apps Inventory (Winget, Win32, Store, Scoop, Choco)" IsChecked="True" FontWeight="SemiBold" Foreground="{StaticResource TextForeground}" VerticalAlignment="Center"/>
+                                                    <TextBlock Text="Exports winget-apps.json + CSVs + Markdown summary" Foreground="#999999" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                                </DockPanel>
+                                                <CheckBox Name="ChkBackupExcludeSteamGames" Content="Exclude Steam game entries from Win32 list (keeps Steam client)" IsChecked="True" Margin="20,6,0,0" Foreground="#CCCCCC" FontSize="12"/>
+                                            </StackPanel>
+                                        </Border>
+
+                                    </StackPanel>
+                                </ScrollViewer>
+
+                                <!-- Optional Custom Exclusions -->
+                                <Expander Grid.Row="4" Header="Custom Exclusions (Optional)" IsExpanded="False" Margin="0,6,0,6" Foreground="#CCCCCC">
+                                    <Grid Margin="6,6,0,2">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="12"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="Extra Excluded Folders (comma or semicolon separated):" FontSize="11" Foreground="#AAAAAA" Margin="0,0,0,3"/>
+                                            <TextBox Name="BackupExcludeDirsBox" Padding="5,3" ToolTip="Examples: Games, ISOs, D:\Downloads\Temp"/>
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="2">
+                                            <TextBlock Text="Extra Excluded File Patterns (comma or semicolon separated):" FontSize="11" Foreground="#AAAAAA" Margin="0,0,0,3"/>
+                                            <TextBox Name="BackupExcludeFilesBox" Padding="5,3" ToolTip="Examples: *.iso, *.vmdk, *.bak"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Expander>
+
+                                <!-- Bottom Action Bar -->
+                                <Border Grid.Row="5" Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="10,8">
+                                    <DockPanel>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" DockPanel.Dock="Left">
+                                            <CheckBox Name="ChkBackupEncrypt" Content="Encrypt sensitive data (AES-256)" IsChecked="True" Margin="0,0,18,0" Foreground="{StaticResource TextForeground}" ToolTip="Encrypts Credentials and Wi-Fi profiles with a password using AES-256-CBC + HMAC-SHA256 (compatible with winBackup)."/>
+                                            <CheckBox Name="ChkBackupDryRun" Content="Dry-Run (preview only)" IsChecked="False" Foreground="#4FC3F7" ToolTip="Simulates the backup without writing any files."/>
+                                        </StackPanel>
+                                        <Button Name="StartBackupBtn" Content="Start Backup" Padding="20,6" Background="{StaticResource AccentColor}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Right"/>
+                                    </DockPanel>
+                                </Border>
+                            </Grid>
+                        </TabItem>
+
+                        <!-- SUB-TAB 2: RESTORE & VERIFY -->
+                        <TabItem Name="RestoreSubTab" Header="Restore &amp; Verify">
+                            <Grid Margin="5,10,5,5">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <!-- Non-Admin Warning Banner -->
+                                <Border Name="RestoreAdminWarning" Grid.Row="0" Background="#3B2E1E" BorderBrush="#FFB74D" BorderThickness="1" CornerRadius="4" Padding="10,6" Margin="0,0,0,8" Visibility="Collapsed">
+                                    <TextBlock Text="Running as Standard User: Restore is available, but Wi-Fi profile import and some winget installs may require Administrator privileges." Foreground="#FFB74D" FontSize="12" TextWrapping="Wrap"/>
+                                </Border>
+
+                                <!-- Backup Source Folder Row -->
+                                <Grid Grid.Row="1" Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Backup Folder:" VerticalAlignment="Center" Margin="0,0,10,0" FontWeight="SemiBold" Foreground="{StaticResource TextForeground}"/>
+                                    <TextBox Name="RestoreSourceTextBox" Grid.Column="1" VerticalContentAlignment="Center" Padding="6,4" Margin="0,0,8,0" ToolTip="Path to a WinBackup_* folder OR a parent directory containing WinBackup_* folders."/>
+                                    <Button Name="RestoreBrowseSourceBtn" Grid.Column="2" Content="Browse..." Padding="14,5" Margin="0,0,6,0"/>
+                                    <Button Name="RestoreRefreshBtn" Grid.Column="3" Content="Load" Padding="12,5"/>
+                                </Grid>
+
+                                <!-- Detected Backups Dropdown -->
+                                <Grid Grid.Row="2" Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Selected Backup:" VerticalAlignment="Center" Margin="0,0,10,0" Foreground="#AAAAAA"/>
+                                    <ComboBox Name="RestoreBackupCombo" Grid.Column="1" IsEnabled="False"/>
+                                </Grid>
+
+                                <!-- Manifest Summary & InstalledApps Quick Actions -->
+                                <Border Name="RestoreManifestCard" Grid.Row="3" Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,8">
+                                    <DockPanel>
+                                        <StackPanel Name="RestoreAppsToolsPanel" Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center" Visibility="Collapsed">
+                                            <Button Name="RestoreLoadQueueBtn" Content="Load Apps into Install Queue" Padding="10,4" Margin="8,0,6,0" ToolTip="Parses apps\winget-apps.json and adds packages to the Discover / Install Queue."/>
+                                            <Button Name="RestoreOpenSummaryBtn" Content="Open Apps Summary" Padding="10,4" ToolTip="Opens apps\installed-apps-summary.md."/>
+                                        </StackPanel>
+                                        <TextBlock Name="RestoreManifestInfoText" Text="Select a backup folder above to inspect its contents and choose what to restore." Foreground="#CCCCCC" FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                    </DockPanel>
+                                </Border>
+
+                                <!-- Restore Selection Toolbar -->
+                                <DockPanel Grid.Row="4" Margin="0,0,0,6">
+                                    <TextBlock Text="Choose what to restore from this backup:" VerticalAlignment="Center" Foreground="#AAAAAA" FontSize="12" DockPanel.Dock="Left"/>
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button Name="RestoreSelectAllBtn" Content="Select All" Padding="10,3" Margin="0,0,6,0" IsEnabled="False"/>
+                                        <Button Name="RestoreSelectNoneBtn" Content="Select None" Padding="10,3" IsEnabled="False"/>
+                                    </StackPanel>
+                                </DockPanel>
+
+                                <!-- Dynamic Restore Category & Sub-Item Picker -->
+                                <ScrollViewer Grid.Row="5" VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
+                                    <StackPanel Name="RestoreItemsPanel">
+                                        <TextBlock Text="No backup loaded." Foreground="#888888" FontStyle="Italic" Margin="4"/>
+                                    </StackPanel>
+                                </ScrollViewer>
+
+                                <!-- Bottom Restore & Verify Action Bar -->
+                                <Border Grid.Row="6" Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,8,0,0">
+                                    <DockPanel>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" DockPanel.Dock="Left">
+                                            <TextBlock Text="Conflict Policy:" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{StaticResource TextForeground}"/>
+                                            <ComboBox Name="RestoreConflictPolicyCombo" Width="185" Margin="0,0,16,0" SelectedIndex="0" ToolTip="How to handle files that already exist on this PC.">
+                                                <ComboBoxItem Content="BackupBeforeOverwrite" ToolTip="Saves conflicting target files to %USERPROFILE%\WinBackup_PreRestore_&lt;timestamp&gt;\ before overwriting."/>
+                                                <ComboBoxItem Content="SkipExisting" ToolTip="Leaves existing files and credentials untouched."/>
+                                                <ComboBoxItem Content="Overwrite" ToolTip="Overwrites conflicting files directly."/>
+                                            </ComboBox>
+                                            <CheckBox Name="ChkRestoreDryRun" Content="Dry-Run (preview first)" IsChecked="True" VerticalAlignment="Center" Foreground="#4FC3F7" ToolTip="Previews what would be restored without modifying any files."/>
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                            <Button Name="VerifyBackupBtn" Content="Verify Backup" Padding="14,6" Margin="0,0,8,0" IsEnabled="False" ToolTip="Validates manifest.json, category folders, and encryption password."/>
+                                            <Button Name="StartRestoreBtn" Content="Start Restore" Padding="20,6" Background="{StaticResource AccentColor}" Foreground="White" FontWeight="Bold" IsEnabled="False"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                            </Grid>
+                        </TabItem>
+
+                    </TabControl>
+                </Grid>
             </TabItem>
             
         </TabControl>
@@ -1564,7 +4354,8 @@ $TemplateNames = @(
     "TpliTunes", "TplVLC", "TplWinamp", "TplAudacity", "TplKLite", "TplHandBrake",
     "TplKrita", "TplPaintNet", "TplGimp", "TplInkscape", "TplFastStone",
     "TplEverything", "TplAnyDesk", "TplTightVNC", "TplWizTree", "TplQBittorrent", "TplLocalSend", "TplFileZilla", "TplWinSCP", "TplHeidiSQL", "TplDBeaver", "TplVSCode", "TplPython", "TplGit",
-    "TplSteam", "TplEpic", "TplGOG"
+    "TplSteam", "TplEpic", "TplGOG",
+    "TplWinhance", "TplExplorerPatcher"
 )
 
 $TemplateCheckboxes = @()
@@ -1596,6 +4387,43 @@ $UtilClearLogsBtn = $Window.FindName("UtilClearLogsBtn")
 $UtilIconCacheBtn = $Window.FindName("UtilIconCacheBtn")
 $UtilExportODBCBtn = $Window.FindName("UtilExportODBCBtn")
 $UtilImportODBCBtn = $Window.FindName("UtilImportODBCBtn")
+$ChkHibernate = $Window.FindName("ChkHibernate")
+$ChkFastStartup = $Window.FindName("ChkFastStartup")
+$PowerBlockedWarning = $Window.FindName("PowerBlockedWarning")
+
+# --- Boot & Power toggles ---
+function Get-HibernateEnabled {
+    try {
+        $val = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' -Name 'HibernateEnabled' -ErrorAction Stop).HibernateEnabled
+        return ($val -eq 1)
+    } catch { return $false }
+}
+
+function Get-FastStartupEnabled {
+    try {
+        $val = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -ErrorAction Stop).HiberbootEnabled
+        return ($val -eq 1)
+    } catch { return $false }
+}
+
+function Update-PowerToggles {
+    $hib = Get-HibernateEnabled
+    $fs = Get-FastStartupEnabled
+
+    # Programmatic IsChecked changes do not raise Click, so the handlers stay idle here.
+    $ChkHibernate.IsChecked = $hib
+    $ChkFastStartup.IsChecked = ($hib -and $fs)
+    $ChkFastStartup.IsEnabled = ($isActualAdmin -and $hib)
+    if (-not $hib) {
+        $ChkFastStartup.ToolTip = "Enable Hibernate first: Fast Startup stores the kernel session in hiberfil.sys."
+    } else {
+        $ChkFastStartup.ToolTip = "Hibernates the kernel session on shutdown so the next boot is faster. Requires Hibernate and does not affect Restart."
+    }
+
+    $hypervisor = $false
+    try { $hypervisor = [bool](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).HypervisorPresent } catch {}
+    $PowerBlockedWarning.Visibility = if ($hypervisor -and -not $hib) { 'Visible' } else { 'Collapsed' }
+}
 
 # Privacy & Optimize UI Map
 $PrivacyAdminWarning = $Window.FindName("PrivacyAdminWarning")
@@ -1791,12 +4619,17 @@ if ($isActualAdmin) {
     $UtilIconCacheBtn.IsEnabled = $false
     $UtilExportODBCBtn.IsEnabled = $false
     $UtilImportODBCBtn.IsEnabled = $false
+    $ChkHibernate.IsEnabled = $false
+    $ChkFastStartup.IsEnabled = $false
     
     # Disable Optimize (Privacy/Performance) if not admin
     $PrivacyAdminWarning.Visibility = 'Visible'
     $PerfAdminWarning.Visibility = 'Visible'
     $ApplyOptimizeBtn.IsEnabled = $false
 }
+
+# Reflect the current Hibernate / Fast Startup state (also sets the hypervisor warning)
+Update-PowerToggles
 
 # --- Apply Winget Missing Status to UI ---
 if ($script:WingetMissing) {
@@ -1837,6 +4670,54 @@ $JobProgress = $Window.FindName("JobProgress")
 $StopJobBtn = $Window.FindName("StopJobBtn")
 $StatusText = $Window.FindName("StatusText")
 $NetworkStatusText = $Window.FindName("NetworkStatusText")
+
+# --- Bind Backup & Restore Tab Elements ---
+$BackupRestoreTab = $Window.FindName("BackupRestoreTab")
+$BackupAdminWarning = $Window.FindName("BackupAdminWarning")
+$BackupDestTextBox = $Window.FindName("BackupDestTextBox")
+$BackupBrowseDestBtn = $Window.FindName("BackupBrowseDestBtn")
+$BackupSelectAllBtn = $Window.FindName("BackupSelectAllBtn")
+$BackupSelectNoneBtn = $Window.FindName("BackupSelectNoneBtn")
+$BackupRefreshItemsBtn = $Window.FindName("BackupRefreshItemsBtn")
+$ChkBackupUserData = $Window.FindName("ChkBackupUserData")
+$BackupUserFoldersPanel = $Window.FindName("BackupUserFoldersPanel")
+$BackupUserDotfilesPanel = $Window.FindName("BackupUserDotfilesPanel")
+$ChkBackupAppData = $Window.FindName("ChkBackupAppData")
+$BackupAppDataScopesPanel = $Window.FindName("BackupAppDataScopesPanel")
+$ChkBackupBrowserData = $Window.FindName("ChkBackupBrowserData")
+$BackupBrowsersPanel = $Window.FindName("BackupBrowsersPanel")
+$BackupNoBrowsersText = $Window.FindName("BackupNoBrowsersText")
+$ChkBackupCredentials = $Window.FindName("ChkBackupCredentials")
+$ChkBackupWifiProfiles = $Window.FindName("ChkBackupWifiProfiles")
+$ChkBackupInstalledApps = $Window.FindName("ChkBackupInstalledApps")
+$ChkBackupExcludeSteamGames = $Window.FindName("ChkBackupExcludeSteamGames")
+$BackupExcludeDirsBox = $Window.FindName("BackupExcludeDirsBox")
+$BackupExcludeFilesBox = $Window.FindName("BackupExcludeFilesBox")
+$ChkBackupEncrypt = $Window.FindName("ChkBackupEncrypt")
+$ChkBackupDryRun = $Window.FindName("ChkBackupDryRun")
+$StartBackupBtn = $Window.FindName("StartBackupBtn")
+
+$RestoreAdminWarning = $Window.FindName("RestoreAdminWarning")
+$RestoreSourceTextBox = $Window.FindName("RestoreSourceTextBox")
+$RestoreBrowseSourceBtn = $Window.FindName("RestoreBrowseSourceBtn")
+$RestoreRefreshBtn = $Window.FindName("RestoreRefreshBtn")
+$RestoreBackupCombo = $Window.FindName("RestoreBackupCombo")
+$RestoreManifestInfoText = $Window.FindName("RestoreManifestInfoText")
+$RestoreAppsToolsPanel = $Window.FindName("RestoreAppsToolsPanel")
+$RestoreLoadQueueBtn = $Window.FindName("RestoreLoadQueueBtn")
+$RestoreOpenSummaryBtn = $Window.FindName("RestoreOpenSummaryBtn")
+$RestoreSelectAllBtn = $Window.FindName("RestoreSelectAllBtn")
+$RestoreSelectNoneBtn = $Window.FindName("RestoreSelectNoneBtn")
+$RestoreItemsPanel = $Window.FindName("RestoreItemsPanel")
+$RestoreConflictPolicyCombo = $Window.FindName("RestoreConflictPolicyCombo")
+$ChkRestoreDryRun = $Window.FindName("ChkRestoreDryRun")
+$VerifyBackupBtn = $Window.FindName("VerifyBackupBtn")
+$StartRestoreBtn = $Window.FindName("StartRestoreBtn")
+
+if (-not $isActualAdmin) {
+    $BackupAdminWarning.Visibility = 'Visible'
+    $RestoreAdminWarning.Visibility = 'Visible'
+}
 
 # --- Initialize the Observable Queue ---
 $script:InstallQueue = New-Object System.Collections.ObjectModel.ObservableCollection[object]
@@ -1899,7 +4780,55 @@ function New-WorkerRunspace {
         'ConvertFrom-ChocoOutput',
         'ConvertFrom-ChocoOutdated',
         'Split-CommandLine',
-        'Get-OptimizeRegistryMap'
+        'Get-OptimizeRegistryMap',
+        'Get-WinBackupDefaultConfig',
+        'Initialize-WBLogFile',
+        'Reset-WBLogFile',
+        'Write-WBLog',
+        'Test-WBCancelled',
+        'Test-WBIsAdmin',
+        'Get-CurrentUserContext',
+        'Ensure-WBDirectory',
+        'Format-ByteSize',
+        'Format-Duration',
+        'ConvertFrom-SecureStringToPlainText',
+        'Get-DerivedKeys',
+        'Compare-ByteArraysConstantTime',
+        'Protect-StringToFile',
+        'Unprotect-StringFromFile',
+        'Format-WBProcessArguments',
+        'Update-WBProgressUi',
+        'Get-RobocopyPlan',
+        'Backup-ConflictingFiles',
+        'Resolve-ExcludeDirs',
+        'Invoke-SafeRobocopy',
+        'Write-BackupManifest',
+        'Read-BackupManifest',
+        'Get-BackupFolders',
+        'Get-BackupContentsSummary',
+        'Resolve-KnownFolderPath',
+        'Backup-UserData',
+        'Restore-UserData',
+        'Get-AppDataScopePath',
+        'Expand-ScopeExclusions',
+        'Backup-AppData',
+        'Restore-AppData',
+        'Get-InstalledBrowserDefinitions',
+        'Get-RunningBrowserProcesses',
+        'Backup-BrowserData',
+        'Restore-BrowserData',
+        'Initialize-CredManagerType',
+        'Backup-WindowsCredentials',
+        'Restore-WindowsCredentials',
+        'Test-WlanServiceAvailable',
+        'Backup-WifiProfiles',
+        'Restore-WifiProfiles',
+        'Test-IsSteamGameEntry',
+        'Get-Win32InstalledApps',
+        'Backup-InstalledApps',
+        'Restore-InstalledApps',
+        'Get-WingetPackagesFromBackup',
+        'Invoke-WinBackupVerify'
     )
     foreach ($fnName in $sharedFunctions) {
         $fnItem = Get-Item "Function:\$fnName" -ErrorAction SilentlyContinue
@@ -2489,6 +5418,69 @@ $bgJobBlock = {
                     $Hash.Result = "Error: $($_.Exception.Message)"
                 }
             }
+            'UtilHibernateOn' {
+                $Hash.LogQueue.Enqueue(">>> Enabling hibernation (S4) and creating hiberfil.sys...")
+                $out = (& powercfg.exe /hibernate on 2>&1 | Out-String).Trim()
+                if ($out) { ($out -split "`r?`n") | Where-Object { $_.Trim() } | ForEach-Object { $Hash.LogQueue.Enqueue("    $($_.Trim())") } }
+                $hiberFile = Join-Path $env:SystemDrive 'hiberfil.sys'
+                if (Test-Path -LiteralPath $hiberFile) {
+                    $Hash.LogQueue.Enqueue("[+] Hibernation enabled. 'Hibernate' and 'Fast Startup' now appear in Power Options.")
+                    $Hash.Result = "Success"
+                } else {
+                    $Hash.LogQueue.Enqueue("[-] Windows did not create hiberfil.sys, so hibernation is still unavailable.")
+                    try {
+                        if ((Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).HypervisorPresent) {
+                            $Hash.LogQueue.Enqueue("    Cause: a hypervisor is running (Hyper-V, WSL2, Windows Sandbox or VBS / Memory Integrity).")
+                            $Hash.LogQueue.Enqueue("    Turn off Memory Integrity in Windows Security > Device security > Core isolation, reboot, then retry.")
+                        }
+                    } catch {}
+                    $Hash.Result = "Error: Hibernation could not be enabled."
+                }
+            }
+            'UtilHibernateOff' {
+                $Hash.LogQueue.Enqueue(">>> Disabling hibernation and deleting hiberfil.sys...")
+                $out = (& powercfg.exe /hibernate off 2>&1 | Out-String).Trim()
+                if ($out) { ($out -split "`r?`n") | Where-Object { $_.Trim() } | ForEach-Object { $Hash.LogQueue.Enqueue("    $($_.Trim())") } }
+                try { Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -Value 0 -Type DWord -ErrorAction SilentlyContinue } catch {}
+                $hiberFile = Join-Path $env:SystemDrive 'hiberfil.sys'
+                if (-not (Test-Path -LiteralPath $hiberFile)) {
+                    $Hash.LogQueue.Enqueue("[+] Hibernation disabled. 'Hibernate' and 'Fast Startup' are now hidden in Power Options.")
+                    $Hash.Result = "Success"
+                } else {
+                    $Hash.Result = "Error: hiberfil.sys is still present."
+                }
+            }
+            'UtilFastStartupOn' {
+                $Hash.LogQueue.Enqueue(">>> Enabling Fast Startup...")
+                $hiberFile = Join-Path $env:SystemDrive 'hiberfil.sys'
+                if (-not (Test-Path -LiteralPath $hiberFile)) {
+                    $Hash.LogQueue.Enqueue("    Hibernation is off; enabling it first (Fast Startup requires hiberfil.sys)...")
+                    $out = (& powercfg.exe /hibernate on 2>&1 | Out-String).Trim()
+                    if ($out) { ($out -split "`r?`n") | Where-Object { $_.Trim() } | ForEach-Object { $Hash.LogQueue.Enqueue("    $($_.Trim())") } }
+                }
+                if (Test-Path -LiteralPath $hiberFile) {
+                    try {
+                        Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -Value 1 -Type DWord -ErrorAction Stop
+                        $Hash.LogQueue.Enqueue("[+] Fast Startup enabled. It applies to the next 'Shut down' (Restart always performs a full boot).")
+                        $Hash.Result = "Success"
+                    } catch {
+                        $Hash.Result = "Error: $($_.Exception.Message)"
+                    }
+                } else {
+                    $Hash.LogQueue.Enqueue("[-] Fast Startup needs hibernation, which Windows refused to enable.")
+                    $Hash.Result = "Error: Hibernation is unavailable."
+                }
+            }
+            'UtilFastStartupOff' {
+                $Hash.LogQueue.Enqueue(">>> Disabling Fast Startup...")
+                try {
+                    Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -Value 0 -Type DWord -ErrorAction Stop
+                    $Hash.LogQueue.Enqueue("[+] Fast Startup disabled. 'Shut down' now performs a full shutdown (hibernation stays available).")
+                    $Hash.Result = "Success"
+                } catch {
+                    $Hash.Result = "Error: $($_.Exception.Message)"
+                }
+            }
             'UtilDriverUpdate' {
                 try {
                     $Hash.LogQueue.Enqueue(">>> Connecting to Microsoft Update Catalog...")
@@ -2567,8 +5559,11 @@ $bgJobBlock = {
             'UtilSDIO' {
                 $Hash.LogQueue.Enqueue(">>> Initializing Snappy Driver Installer Origin (SDIO)...")
                 
-                # Create the dedicated folder
-                $SDIODir = Join-Path $Hash.AppPath "SDIO"
+                # Resolve the user's Downloads folder (respects OneDrive/redirection), then create the dedicated folder there
+                $DownloadsPath = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -Name '{374DE290-123F-4565-9164-39C4925E467B}' -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'
+                if ($DownloadsPath) { $DownloadsPath = [Environment]::ExpandEnvironmentVariables($DownloadsPath) }
+                if (-not $DownloadsPath -or -not (Test-Path $DownloadsPath)) { $DownloadsPath = Join-Path $env:USERPROFILE "Downloads" }
+                $SDIODir = Join-Path $DownloadsPath "SDIO"
                 if (-not (Test-Path $SDIODir)) {
                     New-Item -ItemType Directory -Path $SDIODir -Force | Out-Null
                 }
@@ -2713,6 +5708,226 @@ $bgJobBlock = {
                 $Hash.LogQueue.Enqueue("[+] Optimization & Customization settings applied successfully.")
                 $Hash.Result = "Success"
             }
+
+            'WinBackup_Run' {
+                $script:WBSyncHash = $Hash
+                $Hash.CancelRequested = $false
+                $Hash.ActiveChildPid = $null
+                $payload = $Query
+                try {
+                    $cfg = Get-WinBackupDefaultConfig
+                    $cfg.excludeSteamGames = [bool]$payload.ExcludeSteamGames
+                    $ctx = Get-CurrentUserContext
+                    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+                    $backupDir = Join-Path -Path $payload.DestinationRoot -ChildPath ("WinBackup_{0}_{1}" -f $ctx.ComputerName, $stamp)
+                    $isDryRun = [bool]$payload.DryRun
+
+                    if (-not $isDryRun) {
+                        Ensure-WBDirectory -Path $backupDir
+                        Initialize-WBLogFile -Path (Join-Path -Path $backupDir -ChildPath 'backup.log')
+                    }
+
+                    Write-WBLog "Starting WinBackup ($(if ($isDryRun) { 'DRY-RUN' } else { 'LIVE' }))" -Level INFO
+                    Write-WBLog "Source: $($ctx.UserDomain)\$($ctx.UserName) on $($ctx.ComputerName) ($($ctx.OSCaption))" -Level INFO
+                    Write-WBLog "Target: $backupDir" -Level INFO
+                    Write-WBLog "Categories: $($payload.Categories -join ', ')" -Level INFO
+                    if ($payload.ExtraExcludeDirs -and $payload.ExtraExcludeDirs.Count -gt 0) {
+                        Write-WBLog "Extra excluded folders: $($payload.ExtraExcludeDirs -join ', ')" -Level INFO
+                    }
+                    if ($payload.ExtraExcludeFiles -and $payload.ExtraExcludeFiles.Count -gt 0) {
+                        Write-WBLog "Extra excluded files: $($payload.ExtraExcludeFiles -join ', ')" -Level INFO
+                    }
+                    if (-not (Test-WBIsAdmin)) {
+                        Write-WBLog 'Not running as Administrator. Wi-Fi key export and some system operations may fail.' -Level WARN
+                    }
+
+                    $allOrder = @('UserData', 'AppData', 'BrowserData', 'Credentials', 'WifiProfiles', 'InstalledApps')
+                    $orderedCategories = @($allOrder | Where-Object { $payload.Categories -contains $_ })
+                    $totalCategories = $orderedCategories.Count
+                    $categoryIndex = 0
+                    $workflowStart = Get-Date
+                    $results = [ordered]@{}
+
+                    foreach ($category in $orderedCategories) {
+                        Test-WBCancelled
+                        $categoryIndex++
+                        $activity = "[$categoryIndex/$totalCategories] $category"
+                        $Hash.StatusMsg = "$activity..."
+                        Write-WBLog "--- Category $categoryIndex of ${totalCategories}: $category ---" -Level INFO
+                        $categoryStart = Get-Date
+
+                        switch ($category) {
+                            'UserData' {
+                                $results['UserData'] = Backup-UserData -BackupDir $backupDir -Config $cfg `
+                                    -SelectedFolders $payload.SelectedFolders `
+                                    -SelectedDotfiles $payload.SelectedDotfiles `
+                                    -ExtraExcludeDirs $payload.ExtraExcludeDirs `
+                                    -ExtraExcludeFiles $payload.ExtraExcludeFiles `
+                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                            }
+                            'AppData' {
+                                $results['AppData'] = Backup-AppData -BackupDir $backupDir -Config $cfg `
+                                    -SelectedScopes $payload.SelectedAppDataScopes `
+                                    -ExtraExcludeDirs $payload.ExtraExcludeDirs `
+                                    -ExtraExcludeFiles $payload.ExtraExcludeFiles `
+                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                            }
+                            'BrowserData' {
+                                $results['BrowserData'] = Backup-BrowserData -BackupDir $backupDir -Config $cfg `
+                                    -SelectedBrowsers $payload.SelectedBrowsers `
+                                    -CloseRunningBrowsers:([bool]$payload.CloseRunningBrowsers) `
+                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                            }
+                            'Credentials' {
+                                $results['Credentials'] = Backup-WindowsCredentials -BackupDir $backupDir `
+                                    -EncryptionPassword $payload.EncryptionPassword -DryRun:$isDryRun
+                            }
+                            'WifiProfiles' {
+                                $results['WifiProfiles'] = Backup-WifiProfiles -BackupDir $backupDir `
+                                    -EncryptionPassword $payload.EncryptionPassword -DryRun:$isDryRun
+                            }
+                            'InstalledApps' {
+                                $results['InstalledApps'] = Backup-InstalledApps -BackupDir $backupDir -Config $cfg -DryRun:$isDryRun
+                            }
+                        }
+
+                        $categoryElapsed = (Get-Date) - $categoryStart
+                        Write-WBLog ("Category {0} finished in {1}." -f $category, (Format-Duration -Seconds $categoryElapsed.TotalSeconds)) -Level INFO
+                    }
+
+                    if (-not $isDryRun) {
+                        $manifest = [ordered]@{
+                            schemaVersion      = 1
+                            createdAt          = (Get-Date -Format 'o')
+                            source             = $ctx
+                            categories         = @($orderedCategories)
+                            encryptedSensitive = ($null -ne $payload.EncryptionPassword)
+                            results            = $results
+                        }
+                        Write-BackupManifest -BackupDir $backupDir -ManifestData $manifest | Out-Null
+                        $totalElapsed = (Get-Date) - $workflowStart
+                        Write-WBLog ("Backup completed successfully in {0}: {1}" -f (Format-Duration -Seconds $totalElapsed.TotalSeconds), $backupDir) -Level OK
+                    }
+                    else {
+                        Write-WBLog '[DryRun] Dry-run backup complete. No files were written.' -Level DRYRUN
+                    }
+
+                    $Hash.Result = [PSCustomObject]@{ Success = $true; BackupDir = $backupDir; DryRun = $isDryRun }
+                }
+                finally {
+                    Reset-WBLogFile
+                    $Hash.ActiveChildPid = $null
+                }
+            }
+
+            'WinBackup_Restore' {
+                $script:WBSyncHash = $Hash
+                $Hash.CancelRequested = $false
+                $Hash.ActiveChildPid = $null
+                $payload = $Query
+                try {
+                    $cfg = Get-WinBackupDefaultConfig
+                    $targetDir = $payload.BackupDir
+                    $isDryRun = [bool]$payload.DryRun
+                    $policy = [string]$payload.ConflictPolicy
+
+                    if (-not (Test-Path -LiteralPath $targetDir)) {
+                        throw "Backup folder not found: $targetDir"
+                    }
+
+                    $manifest = Read-BackupManifest -BackupDir $targetDir
+                    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+                    $preRestoreRoot = ''
+                    if ($policy -eq 'BackupBeforeOverwrite') {
+                        $preRestoreRoot = Join-Path -Path $env:USERPROFILE -ChildPath ("WinBackup_PreRestore_$stamp")
+                    }
+
+                    if (-not $isDryRun) {
+                        Initialize-WBLogFile -Path (Join-Path -Path $targetDir -ChildPath ("restore_$stamp.log"))
+                    }
+
+                    Write-WBLog "Starting WinBackup Restore ($(if ($isDryRun) { 'DRY-RUN' } else { 'LIVE' }))" -Level INFO
+                    Write-WBLog "Backup Source: $targetDir (from $($manifest.source.ComputerName) / $($manifest.source.UserName) at $($manifest.createdAt))" -Level INFO
+                    Write-WBLog "Categories: $($payload.Categories -join ', ') | Conflict Policy: $policy" -Level INFO
+                    if (-not (Test-WBIsAdmin)) {
+                        Write-WBLog 'Not running as Administrator. Wi-Fi profile import and winget installs may require elevation.' -Level WARN
+                    }
+
+                    $allOrder = @('UserData', 'AppData', 'BrowserData', 'Credentials', 'WifiProfiles', 'InstalledApps')
+                    $orderedCategories = @($allOrder | Where-Object { $payload.Categories -contains $_ })
+                    $totalCategories = $orderedCategories.Count
+                    $categoryIndex = 0
+
+                    foreach ($category in $orderedCategories) {
+                        Test-WBCancelled
+                        $categoryIndex++
+                        $activity = "[$categoryIndex/$totalCategories] Restore $category"
+                        $Hash.StatusMsg = "$activity..."
+                        Write-WBLog "--- Category $categoryIndex of ${totalCategories}: $category ---" -Level INFO
+
+                        switch ($category) {
+                            'UserData' {
+                                Restore-UserData -BackupDir $targetDir -Config $cfg `
+                                    -SelectedFolders $payload.SelectedFolders `
+                                    -SelectedDotfiles $payload.SelectedDotfiles `
+                                    -ConflictPolicy $policy -PreRestoreRoot $preRestoreRoot `
+                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                            }
+                            'AppData' {
+                                Restore-AppData -BackupDir $targetDir -Config $cfg `
+                                    -SelectedScopes $payload.SelectedAppDataScopes `
+                                    -ConflictPolicy $policy -PreRestoreRoot $preRestoreRoot `
+                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                            }
+                            'BrowserData' {
+                                Restore-BrowserData -BackupDir $targetDir -Config $cfg -Manifest $manifest `
+                                    -SelectedBrowsers $payload.SelectedBrowsers `
+                                    -CloseRunningBrowsers:([bool]$payload.CloseRunningBrowsers) `
+                                    -ConflictPolicy $policy -PreRestoreRoot $preRestoreRoot `
+                                    -DryRun:$isDryRun -ShowProgress:(-not $isDryRun) -Activity $activity
+                            }
+                            'Credentials' {
+                                Restore-WindowsCredentials -BackupDir $targetDir `
+                                    -EncryptionPassword $payload.EncryptionPassword `
+                                    -ConflictPolicy $policy -DryRun:$isDryRun
+                            }
+                            'WifiProfiles' {
+                                Restore-WifiProfiles -BackupDir $targetDir `
+                                    -EncryptionPassword $payload.EncryptionPassword -DryRun:$isDryRun
+                            }
+                            'InstalledApps' {
+                                Restore-InstalledApps -BackupDir $targetDir -DryRun:$isDryRun
+                            }
+                        }
+                    }
+
+                    if ($preRestoreRoot -and (Test-Path -LiteralPath $preRestoreRoot)) {
+                        Write-WBLog "Pre-restore backups of overwritten files were saved to: $preRestoreRoot" -Level INFO
+                    }
+
+                    Write-WBLog "Restore workflow finished ($(if ($isDryRun) { 'DRY-RUN' } else { 'LIVE' }))." -Level OK
+                    $Hash.Result = [PSCustomObject]@{ Success = $true; BackupDir = $targetDir; DryRun = $isDryRun; PreRestoreRoot = $preRestoreRoot }
+                }
+                finally {
+                    Reset-WBLogFile
+                    $Hash.ActiveChildPid = $null
+                }
+            }
+
+            'WinBackup_Verify' {
+                $script:WBSyncHash = $Hash
+                $Hash.CancelRequested = $false
+                $Hash.ActiveChildPid = $null
+                $payload = $Query
+                try {
+                    $vRes = Invoke-WinBackupVerify -BackupDir $payload.BackupDir -EncryptionPassword $payload.EncryptionPassword
+                    $Hash.Result = $vRes
+                }
+                finally {
+                    Reset-WBLogFile
+                    $Hash.ActiveChildPid = $null
+                }
+            }
         }
     } catch {
         $Hash.Result = "Error: $($_.Exception.Message)"
@@ -2771,7 +5986,7 @@ function Start-WingetJob($Action, $Query, $Id, $StatusMsg, $IsAdmin = $false, $C
     while ($syncHash.LogQueue.TryDequeue([ref]$dummy)) {}
 
     # Auto-expand the log panel if we are making system changes
-    if ($Action -in @('Install', 'Uninstall', 'Update', 'UtilSystemScan', 'UtilResetWU', 'UtilRestorePoint', 'UtilLongPath', 'UtilDisableLongPath', 'UtilResetNet', 'UtilSMB', 'UtilDisableSMB', 'UtilFileSharing', 'UtilDisableFileSharing', 'UtilDriverUpdate', 'UtilSDIO', 'UtilWingetRepair', 'UtilStoreRepair', 'UtilDiskCleanup', 'UtilIconCache', 'UtilClearLogs', 'ApplyOptimizations', 'UtilExportODBC', 'UtilImportODBC')) {
+    if ($Action -in @('Install', 'Uninstall', 'Update', 'UtilSystemScan', 'UtilResetWU', 'UtilRestorePoint', 'UtilLongPath', 'UtilDisableLongPath', 'UtilResetNet', 'UtilSMB', 'UtilDisableSMB', 'UtilFileSharing', 'UtilDisableFileSharing', 'UtilHibernateOn', 'UtilHibernateOff', 'UtilFastStartupOn', 'UtilFastStartupOff', 'UtilDriverUpdate', 'UtilSDIO', 'UtilWingetRepair', 'UtilStoreRepair', 'UtilDiskCleanup', 'UtilIconCache', 'UtilClearLogs', 'ApplyOptimizations', 'UtilExportODBC', 'UtilImportODBC', 'WinBackup_Run', 'WinBackup_Restore', 'WinBackup_Verify')) {
         $LogExpander.IsExpanded = $true
     }
 
@@ -2787,6 +6002,8 @@ function Start-WingetJob($Action, $Query, $Id, $StatusMsg, $IsAdmin = $false, $C
     $syncHash.Result = $null
     $syncHash.Progress = $null
     $syncHash.StatusMsg = $StatusMsg
+    $syncHash.CancelRequested = $false
+    $syncHash.ActiveChildPid = $null
 
     $script:psInstance = [PowerShell]::Create().AddScript($bgJobBlock).AddArgument($Action).AddArgument($Query).AddArgument($Id).AddArgument($syncHash).AddArgument($IsAdmin).AddArgument($CreateRestore).AddArgument($Manager)
     $script:psInstance.Runspace = $script:runspace
@@ -3016,6 +6233,10 @@ $timer.Add_Tick({
                 'UtilRestorePoint' { $StatusText.Text = "System restore point created successfully." }
                 'UtilLongPath'   { $StatusText.Text = "Long Paths have been enabled successfully." }
                 'UtilDisableLongPath' { $StatusText.Text = "Long Paths have been disabled successfully." }
+                'UtilHibernateOn' { $StatusText.Text = "Hibernation enabled." }
+                'UtilHibernateOff' { $StatusText.Text = "Hibernation disabled." }
+                'UtilFastStartupOn' { $StatusText.Text = "Fast Startup enabled." }
+                'UtilFastStartupOff' { $StatusText.Text = "Fast Startup disabled." }
                 'UtilResetNet'   { $StatusText.Text = "Network adapters reset successfully." }
                 'UtilSMB'        { $StatusText.Text = "SMBv1 protocol has been enabled." }
                 'UtilDisableSMB' { $StatusText.Text = "SMBv1 protocol has been disabled." }
@@ -3034,7 +6255,51 @@ $timer.Add_Tick({
                 'UtilExportODBC'   { $StatusText.Text = "ODBC Data Sources exported successfully." }
                 'UtilImportODBC'   { $StatusText.Text = "ODBC Data Sources imported successfully." }
                 'ApplyOptimizations' { $StatusText.Text = "Optimization & Customization settings applied successfully." }
+                'WinBackup_Run' {
+                    if ($res -and $res.DryRun) {
+                        $StatusText.Text = "Backup Dry-Run preview finished (no files written)."
+                    } elseif ($res -and $res.BackupDir) {
+                        $StatusText.Text = "Backup completed: $($res.BackupDir)"
+                        $script:InModalDialog = $true
+                        try {
+                            [System.Windows.MessageBox]::Show("Backup completed successfully!`n`nSaved to:`n$($res.BackupDir)", "Backup Complete", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+                        } finally { $script:InModalDialog = $false }
+                    } else {
+                        $StatusText.Text = "Backup finished."
+                    }
+                }
+                'WinBackup_Restore' {
+                    if ($res -and $res.DryRun) {
+                        $StatusText.Text = "Restore Dry-Run preview finished (no files modified)."
+                    } else {
+                        $StatusText.Text = "Restore completed successfully."
+                        $extra = if ($res -and $res.PreRestoreRoot -and (Test-Path -LiteralPath $res.PreRestoreRoot)) { "`n`nPre-restore copies saved to:`n$($res.PreRestoreRoot)" } else { "" }
+                        $script:InModalDialog = $true
+                        try {
+                            [System.Windows.MessageBox]::Show("Restore workflow finished! Check the Live Console Log for details.$extra", "Restore Complete", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+                        } finally { $script:InModalDialog = $false }
+                    }
+                }
+                'WinBackup_Verify' {
+                    if ($res -and $res.Success) {
+                        $StatusText.Text = "Backup verification passed."
+                        $script:InModalDialog = $true
+                        try {
+                            [System.Windows.MessageBox]::Show("Backup verification passed! See the Live Console Log for details.", "Verify Backup", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+                        } finally { $script:InModalDialog = $false }
+                    } else {
+                        $StatusText.Text = "Backup verification found issues (see log)."
+                        $script:InModalDialog = $true
+                        try {
+                            [System.Windows.MessageBox]::Show("Backup verification detected one or more failures (for example, wrong encryption password). Check the Live Console Log for details.", "Verify Backup", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning) | Out-Null
+                        } finally { $script:InModalDialog = $false }
+                    }
+                }
             }
+        }
+
+        if ($action -in @('UtilHibernateOn', 'UtilHibernateOff', 'UtilFastStartupOn', 'UtilFastStartupOff')) {
+            Update-PowerToggles
         }
     }
 })
@@ -3087,12 +6352,17 @@ $StopJobBtn.Add_Click({
         $StatusText.Text = "Stopping operation..."
         $StopJobBtn.IsEnabled = $false
         $script:WasJobStopped = $true
+        $syncHash.CancelRequested = $true
+
+        if ($syncHash.ActiveChildPid) {
+            try { Stop-Process -Id $syncHash.ActiveChildPid -Force -ErrorAction SilentlyContinue } catch {}
+        }
 
         # Non-blocking async stop so the WPF UI never freezes
         try { $script:psInstance.BeginStop($null, $null) | Out-Null } catch {}
 
         # If a Winget operation was running, terminate winget cleanly
-        if ($syncHash.Action -in @('Search', 'Installed', 'Install', 'Uninstall', 'Update', 'ShowDetails', 'UtilWingetRepair')) {
+        if ($syncHash.Action -in @('Search', 'Installed', 'Install', 'Uninstall', 'Update', 'ShowDetails', 'UtilWingetRepair', 'WinBackup_Run', 'WinBackup_Restore')) {
             Get-Process -Name winget -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         }
     }
@@ -3457,6 +6727,28 @@ $UtilDisableLongPathBtn.Add_Click({
     if ($msgResult -eq 'Yes') { Start-WingetJob -Action "UtilDisableLongPath" -Query "" -Id "" -StatusMsg "Disabling Long Paths... Please wait." }
 })
 
+$ChkHibernate.Add_Click({
+    if ($script:IsJobRunning) { Update-PowerToggles; $StatusText.Text = "Another task is already running. Wait for it to finish before changing power settings."; return }
+    if ($ChkHibernate.IsChecked -eq $true) {
+        $msgResult = [System.Windows.MessageBox]::Show("Enable hibernation?`n`nWindows will create C:\hiberfil.sys (roughly 40% of installed RAM) and add 'Hibernate' and 'Fast Startup' to Power Options.`n`nContinue?", "Enable Hibernate", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+        if ($msgResult -eq 'Yes') { Start-WingetJob -Action "UtilHibernateOn" -Query "" -Id "" -StatusMsg "Enabling hibernation..." } else { Update-PowerToggles }
+    } else {
+        $msgResult = [System.Windows.MessageBox]::Show("Disable hibernation?`n`nThis deletes C:\hiberfil.sys, frees the disk space, and also turns off Fast Startup and the 'Hibernate' option in the power menu.`n`nContinue?", "Disable Hibernate", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
+        if ($msgResult -eq 'Yes') { Start-WingetJob -Action "UtilHibernateOff" -Query "" -Id "" -StatusMsg "Disabling hibernation..." } else { Update-PowerToggles }
+    }
+})
+
+$ChkFastStartup.Add_Click({
+    if ($script:IsJobRunning) { Update-PowerToggles; $StatusText.Text = "Another task is already running. Wait for it to finish before changing power settings."; return }
+    if ($ChkFastStartup.IsChecked -eq $true) {
+        $msgResult = [System.Windows.MessageBox]::Show("Enable Fast Startup?`n`nWindows will hibernate the kernel session when you shut down, so the next boot is faster. Restart still performs a full boot.`n`nContinue?", "Enable Fast Startup", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+        if ($msgResult -eq 'Yes') { Start-WingetJob -Action "UtilFastStartupOn" -Query "" -Id "" -StatusMsg "Enabling Fast Startup..." } else { Update-PowerToggles }
+    } else {
+        $msgResult = [System.Windows.MessageBox]::Show("Disable Fast Startup?`n`n'Shut down' will perform a full shutdown again. Hibernation stays available.`n`nContinue?", "Disable Fast Startup", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+        if ($msgResult -eq 'Yes') { Start-WingetJob -Action "UtilFastStartupOff" -Query "" -Id "" -StatusMsg "Disabling Fast Startup..." } else { Update-PowerToggles }
+    }
+})
+
 $UtilResetNetBtn.Add_Click({
     $msgResult = [System.Windows.MessageBox]::Show("This will flush DNS, release/renew your IP, and completely reset Winsock and TCP/IP configurations.`n`nYou may briefly lose internet connection. Continue?", "Reset Network", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
     if ($msgResult -eq 'Yes') { Start-WingetJob -Action "UtilResetNet" -Query "" -Id "" -StatusMsg "Resetting Network Adapters and configurations..." }
@@ -3518,7 +6810,7 @@ $UtilDriverBtn.Add_Click({
 })
 
 $UtilSDIOBtn.Add_Click({
-    $msgResult = [System.Windows.MessageBox]::Show("This will launch Snappy Driver Installer Origin (SDIO).`n`nIf this is your first time, it will automatically download the tool and extract it to an 'SDIO' folder next to this app.`n`nContinue?", "Snappy Driver Installer", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+    $msgResult = [System.Windows.MessageBox]::Show("This will launch Snappy Driver Installer Origin (SDIO).`n`nIf this is your first time, it will automatically download the tool and extract it to an 'SDIO' folder inside your Downloads folder.`n`nContinue?", "Snappy Driver Installer", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
     if ($msgResult -eq 'Yes') { Start-WingetJob -Action "UtilSDIO" -Query "" -Id "" -StatusMsg "Initializing Snappy Driver Installer... Please wait." }
 })
 
@@ -3704,10 +6996,897 @@ function Set-OfflineMode {
     }
 }
 
+#region Backup & Restore UI Logic
+
+$script:BackupFolderCheckboxes  = @()
+$script:BackupDotfileCheckboxes = @()
+$script:BackupAppDataCheckboxes = @()
+$script:BackupBrowserCheckboxes = @()
+$script:SyncingBackupChecks     = $false
+$script:CurrentRestoreSummary   = $null
+$script:RestoreControlMap       = $null
+$script:SyncingRestoreChecks    = $false
+
+function Split-ExclusionInput {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
+    return @($Text -split "[,;`r`n]+" | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+
+function Show-WinBackupPasswordDialog {
+    param(
+        [string]$Title = 'Encryption Password',
+        [string]$Prompt = 'Enter encryption password for sensitive data (Wi-Fi & Credentials):',
+        [switch]$Confirm
+    )
+
+    $script:InModalDialog = $true
+    try {
+        $dlg = New-Object System.Windows.Window
+        $dlg.Title = $Title
+        $dlg.Width = 430
+        $dlg.SizeToContent = 'Height'
+        $dlg.WindowStartupLocation = 'CenterOwner'
+        $dlg.Owner = $Window
+        $dlg.ResizeMode = 'NoResize'
+        $dlg.Background = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#1E1E1E'))
+        $dlg.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#D4D4D4'))
+
+        $root = New-Object System.Windows.Controls.StackPanel
+        $root.Margin = New-Object System.Windows.Thickness(16)
+
+        $lbl = New-Object System.Windows.Controls.TextBlock
+        $lbl.Text = $Prompt
+        $lbl.TextWrapping = 'Wrap'
+        $lbl.Margin = New-Object System.Windows.Thickness(0, 0, 0, 10)
+        $root.Children.Add($lbl) | Out-Null
+
+        $pb1 = New-Object System.Windows.Controls.PasswordBox
+        $pb1.Padding = New-Object System.Windows.Thickness(6, 4, 6, 4)
+        $pb1.Margin = New-Object System.Windows.Thickness(0, 0, 0, 10)
+        $pb1.Background = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#2D2D30'))
+        $pb1.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#FFFFFF'))
+        $pb1.BorderBrush = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#3F3F46'))
+        $root.Children.Add($pb1) | Out-Null
+
+        $pb2 = $null
+        if ($Confirm) {
+            $lbl2 = New-Object System.Windows.Controls.TextBlock
+            $lbl2.Text = 'Confirm encryption password:'
+            $lbl2.Margin = New-Object System.Windows.Thickness(0, 0, 0, 6)
+            $root.Children.Add($lbl2) | Out-Null
+
+            $pb2 = New-Object System.Windows.Controls.PasswordBox
+            $pb2.Padding = New-Object System.Windows.Thickness(6, 4, 6, 4)
+            $pb2.Margin = New-Object System.Windows.Thickness(0, 0, 0, 10)
+            $pb2.Background = $pb1.Background
+            $pb2.Foreground = $pb1.Foreground
+            $pb2.BorderBrush = $pb1.BorderBrush
+            $root.Children.Add($pb2) | Out-Null
+        }
+
+        $errTxt = New-Object System.Windows.Controls.TextBlock
+        $errTxt.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#FF6B6B'))
+        $errTxt.FontSize = 11
+        $errTxt.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
+        $errTxt.Visibility = 'Collapsed'
+        $root.Children.Add($errTxt) | Out-Null
+
+        $btnPanel = New-Object System.Windows.Controls.StackPanel
+        $btnPanel.Orientation = 'Horizontal'
+        $btnPanel.HorizontalAlignment = 'Right'
+
+        $okBtn = New-Object System.Windows.Controls.Button
+        $okBtn.Content = 'OK'
+        $okBtn.IsDefault = $true
+        $okBtn.Width = 85
+        $okBtn.Padding = New-Object System.Windows.Thickness(10, 5, 10, 5)
+        $okBtn.Margin = New-Object System.Windows.Thickness(0, 0, 8, 0)
+        $okBtn.Background = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#007ACC'))
+        $okBtn.Foreground = [System.Windows.Media.Brushes]::White
+        $okBtn.FontWeight = 'SemiBold'
+
+        $cancelBtn = New-Object System.Windows.Controls.Button
+        $cancelBtn.Content = 'Cancel'
+        $cancelBtn.IsCancel = $true
+        $cancelBtn.Width = 85
+        $cancelBtn.Padding = New-Object System.Windows.Thickness(10, 5, 10, 5)
+        $cancelBtn.Background = $pb1.Background
+        $cancelBtn.Foreground = $dlg.Foreground
+
+        $btnPanel.Children.Add($okBtn) | Out-Null
+        $btnPanel.Children.Add($cancelBtn) | Out-Null
+        $root.Children.Add($btnPanel) | Out-Null
+
+        $dlg.Content = $root
+
+        $script:WBPwResult = $null
+        $okBtn.Add_Click({
+            if ([string]::IsNullOrEmpty($pb1.Password)) {
+                $errTxt.Text = 'Password cannot be empty.'
+                $errTxt.Visibility = 'Visible'
+                return
+            }
+            if ($Confirm -and ($pb1.Password -cne $pb2.Password)) {
+                $errTxt.Text = 'Passwords do not match. Please try again.'
+                $errTxt.Visibility = 'Visible'
+                return
+            }
+            $script:WBPwResult = $pb1.SecurePassword.Copy()
+            $dlg.DialogResult = $true
+            $dlg.Close()
+        })
+
+        $dlg.Add_Loaded({ $pb1.Focus() | Out-Null })
+        $shown = $dlg.ShowDialog()
+        if ($shown -eq $true) { return $script:WBPwResult }
+        return $null
+    }
+    finally {
+        $script:InModalDialog = $false
+    }
+}
+
+function Show-RunningBrowsersDialog {
+    param([string[]]$RunningProcesses)
+
+    $script:InModalDialog = $true
+    try {
+        $dlg = New-Object System.Windows.Window
+        $dlg.Title = 'Running Browsers Detected'
+        $dlg.Width = 460
+        $dlg.SizeToContent = 'Height'
+        $dlg.WindowStartupLocation = 'CenterOwner'
+        $dlg.Owner = $Window
+        $dlg.ResizeMode = 'NoResize'
+        $dlg.Background = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#1E1E1E'))
+        $dlg.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#D4D4D4'))
+
+        $root = New-Object System.Windows.Controls.StackPanel
+        $root.Margin = New-Object System.Windows.Thickness(16)
+
+        $msg = New-Object System.Windows.Controls.TextBlock
+        $msg.Text = "The following browser process(es) are currently running:`n`n  $($RunningProcesses -join ', ')`n`nOpen browsers lock SQLite databases (bookmarks, history, logins). Close them now for a clean copy?"
+        $msg.TextWrapping = 'Wrap'
+        $msg.Margin = New-Object System.Windows.Thickness(0, 0, 0, 14)
+        $root.Children.Add($msg) | Out-Null
+
+        $btnPanel = New-Object System.Windows.Controls.StackPanel
+        $btnPanel.Orientation = 'Horizontal'
+        $btnPanel.HorizontalAlignment = 'Right'
+
+        $script:WBBrowserChoice = 'Cancel'
+
+        $closeBtn = New-Object System.Windows.Controls.Button
+        $closeBtn.Content = 'Close Browsers & Continue'
+        $closeBtn.Padding = New-Object System.Windows.Thickness(12, 6, 12, 6)
+        $closeBtn.Margin = New-Object System.Windows.Thickness(0, 0, 8, 0)
+        $closeBtn.Background = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#007ACC'))
+        $closeBtn.Foreground = [System.Windows.Media.Brushes]::White
+        $closeBtn.FontWeight = 'SemiBold'
+        $closeBtn.Add_Click({ $script:WBBrowserChoice = 'Close'; $dlg.DialogResult = $true; $dlg.Close() })
+
+        $contBtn = New-Object System.Windows.Controls.Button
+        $contBtn.Content = 'Continue Anyway'
+        $contBtn.Padding = New-Object System.Windows.Thickness(12, 6, 12, 6)
+        $contBtn.Margin = New-Object System.Windows.Thickness(0, 0, 8, 0)
+        $contBtn.Background = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#2D2D30'))
+        $contBtn.Foreground = $dlg.Foreground
+        $contBtn.Add_Click({ $script:WBBrowserChoice = 'Continue'; $dlg.DialogResult = $true; $dlg.Close() })
+
+        $cancelBtn = New-Object System.Windows.Controls.Button
+        $cancelBtn.Content = 'Cancel'
+        $cancelBtn.IsCancel = $true
+        $cancelBtn.Padding = New-Object System.Windows.Thickness(12, 6, 12, 6)
+        $cancelBtn.Background = $contBtn.Background
+        $cancelBtn.Foreground = $dlg.Foreground
+        $cancelBtn.Add_Click({ $script:WBBrowserChoice = 'Cancel'; $dlg.Close() })
+
+        $btnPanel.Children.Add($closeBtn) | Out-Null
+        $btnPanel.Children.Add($contBtn) | Out-Null
+        $btnPanel.Children.Add($cancelBtn) | Out-Null
+        $root.Children.Add($btnPanel) | Out-Null
+
+        $dlg.Content = $root
+        $dlg.ShowDialog() | Out-Null
+        return $script:WBBrowserChoice
+    }
+    finally {
+        $script:InModalDialog = $false
+    }
+}
+
+function New-WBSubCheckBox {
+    param(
+        [string]$Label,
+        [string]$TagValue,
+        [bool]$Checked = $true,
+        [bool]$Available = $true,
+        [string]$ToolTipText = ''
+    )
+    $cb = New-Object System.Windows.Controls.CheckBox
+    $cb.Content = if ($Available) { $Label } else { "$Label (not found)" }
+    $cb.Tag = $TagValue
+    $cb.IsChecked = ($Checked -and $Available)
+    $cb.IsEnabled = $Available
+    $cb.Margin = New-Object System.Windows.Thickness(0, 2, 16, 4)
+    $cb.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString($(if ($Available) { '#D4D4D4' } else { '#777777' })))
+    if ($ToolTipText) { $cb.ToolTip = $ToolTipText }
+    return $cb
+}
+
+function Populate-BackupItemsUi {
+    $cfg = Get-WinBackupDefaultConfig
+
+    # 1. UserData Known Folders
+    $BackupUserFoldersPanel.Children.Clear()
+    $script:BackupFolderCheckboxes = @()
+    foreach ($folderName in $cfg.userFolders) {
+        $resolved = Resolve-KnownFolderPath -FolderName $folderName
+        $exists = Test-Path -LiteralPath $resolved
+        $cb = New-WBSubCheckBox -Label $folderName -TagValue $folderName -Checked $exists -Available $exists -ToolTipText $resolved
+        $cb.Add_Click({
+            if ($script:SyncingBackupChecks) { return }
+            $script:SyncingBackupChecks = $true
+            try {
+                $anyChecked = (@($script:BackupFolderCheckboxes + $script:BackupDotfileCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+                $ChkBackupUserData.IsChecked = $anyChecked
+            } finally { $script:SyncingBackupChecks = $false }
+        })
+        $BackupUserFoldersPanel.Children.Add($cb) | Out-Null
+        $script:BackupFolderCheckboxes += $cb
+    }
+
+    # 2. UserData Dotfiles
+    $BackupUserDotfilesPanel.Children.Clear()
+    $script:BackupDotfileCheckboxes = @()
+    foreach ($dotItem in $cfg.userDotfiles) {
+        $fullPath = Join-Path -Path $env:USERPROFILE -ChildPath $dotItem
+        $exists = Test-Path -LiteralPath $fullPath
+        $cb = New-WBSubCheckBox -Label $dotItem -TagValue $dotItem -Checked $exists -Available $exists -ToolTipText $fullPath
+        $cb.Add_Click({
+            if ($script:SyncingBackupChecks) { return }
+            $script:SyncingBackupChecks = $true
+            try {
+                $anyChecked = (@($script:BackupFolderCheckboxes + $script:BackupDotfileCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+                $ChkBackupUserData.IsChecked = $anyChecked
+            } finally { $script:SyncingBackupChecks = $false }
+        })
+        $BackupUserDotfilesPanel.Children.Add($cb) | Out-Null
+        $script:BackupDotfileCheckboxes += $cb
+    }
+
+    # 3. AppData Scopes
+    $BackupAppDataScopesPanel.Children.Clear()
+    $script:BackupAppDataCheckboxes = @()
+    foreach ($scope in $cfg.appDataScopes) {
+        $scopePath = Get-AppDataScopePath -Scope $scope
+        $exists = Test-Path -LiteralPath $scopePath
+        $cb = New-WBSubCheckBox -Label $scope -TagValue $scope -Checked $exists -Available $exists -ToolTipText $scopePath
+        $cb.Add_Click({
+            if ($script:SyncingBackupChecks) { return }
+            $script:SyncingBackupChecks = $true
+            try {
+                $anyChecked = (@($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+                $ChkBackupAppData.IsChecked = $anyChecked
+            } finally { $script:SyncingBackupChecks = $false }
+        })
+        $BackupAppDataScopesPanel.Children.Add($cb) | Out-Null
+        $script:BackupAppDataCheckboxes += $cb
+    }
+
+    # 4. Detected Browsers
+    $BackupBrowsersPanel.Children.Clear()
+    $script:BackupBrowserCheckboxes = @()
+    $detectedBrowsers = @(Get-InstalledBrowserDefinitions | Where-Object { Test-Path -LiteralPath $_.Path })
+    if ($detectedBrowsers.Count -eq 0) {
+        $BackupNoBrowsersText.Visibility = 'Visible'
+        $ChkBackupBrowserData.IsChecked = $false
+    }
+    else {
+        $BackupNoBrowsersText.Visibility = 'Collapsed'
+        foreach ($b in $detectedBrowsers) {
+            $cb = New-WBSubCheckBox -Label "$($b.Name) ($($b.Engine))" -TagValue $b.Name -Checked $true -Available $true -ToolTipText $b.Path
+            $cb.Add_Click({
+                if ($script:SyncingBackupChecks) { return }
+                $script:SyncingBackupChecks = $true
+                try {
+                    $anyChecked = (@($script:BackupBrowserCheckboxes | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+                    $ChkBackupBrowserData.IsChecked = $anyChecked
+                } finally { $script:SyncingBackupChecks = $false }
+            })
+            $BackupBrowsersPanel.Children.Add($cb) | Out-Null
+            $script:BackupBrowserCheckboxes += $cb
+        }
+    }
+}
+
+# Master <-> sub-item sync for Backup category checkboxes
+$ChkBackupUserData.Add_Click({
+    if ($script:SyncingBackupChecks) { return }
+    $script:SyncingBackupChecks = $true
+    try {
+        $state = ($ChkBackupUserData.IsChecked -eq $true)
+        foreach ($cb in ($script:BackupFolderCheckboxes + $script:BackupDotfileCheckboxes)) {
+            if ($cb.IsEnabled) { $cb.IsChecked = $state }
+        }
+    } finally { $script:SyncingBackupChecks = $false }
+})
+
+$ChkBackupAppData.Add_Click({
+    if ($script:SyncingBackupChecks) { return }
+    $script:SyncingBackupChecks = $true
+    try {
+        $state = ($ChkBackupAppData.IsChecked -eq $true)
+        foreach ($cb in $script:BackupAppDataCheckboxes) {
+            if ($cb.IsEnabled) { $cb.IsChecked = $state }
+        }
+    } finally { $script:SyncingBackupChecks = $false }
+})
+
+$ChkBackupBrowserData.Add_Click({
+    if ($script:SyncingBackupChecks) { return }
+    $script:SyncingBackupChecks = $true
+    try {
+        $state = ($ChkBackupBrowserData.IsChecked -eq $true)
+        foreach ($cb in $script:BackupBrowserCheckboxes) {
+            if ($cb.IsEnabled) { $cb.IsChecked = $state }
+        }
+    } finally { $script:SyncingBackupChecks = $false }
+})
+
+$BackupBrowseDestBtn.Add_Click({
+    $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
+    $fbd.Description = 'Select destination folder for Windows Backups (e.g. D:\WinBackups)'
+    if (-not [string]::IsNullOrWhiteSpace($BackupDestTextBox.Text) -and (Test-Path -LiteralPath $BackupDestTextBox.Text)) {
+        $fbd.SelectedPath = $BackupDestTextBox.Text
+    }
+    if ($fbd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $BackupDestTextBox.Text = $fbd.SelectedPath
+    }
+})
+
+$BackupSelectAllBtn.Add_Click({
+    $script:SyncingBackupChecks = $true
+    try {
+        $ChkBackupUserData.IsChecked = $true
+        $ChkBackupAppData.IsChecked = $true
+        $ChkBackupBrowserData.IsChecked = ($script:BackupBrowserCheckboxes.Count -gt 0)
+        $ChkBackupCredentials.IsChecked = $true
+        $ChkBackupWifiProfiles.IsChecked = $true
+        $ChkBackupInstalledApps.IsChecked = $true
+        foreach ($cb in ($script:BackupFolderCheckboxes + $script:BackupDotfileCheckboxes + $script:BackupAppDataCheckboxes + $script:BackupBrowserCheckboxes)) {
+            if ($cb.IsEnabled) { $cb.IsChecked = $true }
+        }
+    } finally { $script:SyncingBackupChecks = $false }
+})
+
+$BackupSelectNoneBtn.Add_Click({
+    $script:SyncingBackupChecks = $true
+    try {
+        $ChkBackupUserData.IsChecked = $false
+        $ChkBackupAppData.IsChecked = $false
+        $ChkBackupBrowserData.IsChecked = $false
+        $ChkBackupCredentials.IsChecked = $false
+        $ChkBackupWifiProfiles.IsChecked = $false
+        $ChkBackupInstalledApps.IsChecked = $false
+        foreach ($cb in ($script:BackupFolderCheckboxes + $script:BackupDotfileCheckboxes + $script:BackupAppDataCheckboxes + $script:BackupBrowserCheckboxes)) {
+            $cb.IsChecked = $false
+        }
+    } finally { $script:SyncingBackupChecks = $false }
+})
+
+$BackupRefreshItemsBtn.Add_Click({
+    Populate-BackupItemsUi
+    $StatusText.Text = 'Refreshed detected folders, dotfiles, and browsers.'
+})
+
+$StartBackupBtn.Add_Click({
+    $destRoot = $BackupDestTextBox.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($destRoot)) {
+        [System.Windows.MessageBox]::Show('Please select a backup destination folder first.', 'Backup Destination Required', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning) | Out-Null
+        return
+    }
+
+    $selectedCategories = New-Object System.Collections.Generic.List[string]
+    $selFolders  = @($script:BackupFolderCheckboxes  | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selDotfiles = @($script:BackupDotfileCheckboxes | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selScopes   = @($script:BackupAppDataCheckboxes | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selBrowsers = @($script:BackupBrowserCheckboxes | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+
+    if (($ChkBackupUserData.IsChecked -eq $true) -and ($selFolders.Count -gt 0 -or $selDotfiles.Count -gt 0)) { $selectedCategories.Add('UserData') }
+    if (($ChkBackupAppData.IsChecked -eq $true) -and ($selScopes.Count -gt 0)) { $selectedCategories.Add('AppData') }
+    if (($ChkBackupBrowserData.IsChecked -eq $true) -and ($selBrowsers.Count -gt 0)) { $selectedCategories.Add('BrowserData') }
+    if ($ChkBackupCredentials.IsChecked -eq $true) { $selectedCategories.Add('Credentials') }
+    if ($ChkBackupWifiProfiles.IsChecked -eq $true) { $selectedCategories.Add('WifiProfiles') }
+    if ($ChkBackupInstalledApps.IsChecked -eq $true) { $selectedCategories.Add('InstalledApps') }
+
+    if ($selectedCategories.Count -eq 0) {
+        [System.Windows.MessageBox]::Show('Please select at least one category or item to back up.', 'Nothing Selected', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning) | Out-Null
+        return
+    }
+
+    $isDryRun = ($ChkBackupDryRun.IsChecked -eq $true)
+    $closeBrowsers = $false
+
+    if (($selectedCategories -contains 'BrowserData') -and -not $isDryRun) {
+        $runningProcs = Get-RunningBrowserProcesses -BrowserNames $selBrowsers
+        if ($runningProcs.Count -gt 0) {
+            $choice = Show-RunningBrowsersDialog -RunningProcesses $runningProcs
+            if ($choice -eq 'Cancel') { return }
+            $closeBrowsers = ($choice -eq 'Close')
+        }
+    }
+
+    $encPassword = $null
+    $needsSensitive = ($selectedCategories -contains 'Credentials') -or ($selectedCategories -contains 'WifiProfiles')
+    if ($needsSensitive -and ($ChkBackupEncrypt.IsChecked -eq $true) -and -not $isDryRun) {
+        $encPassword = Show-WinBackupPasswordDialog -Title 'Encrypt Sensitive Backup Data' -Prompt 'Enter a password to encrypt Windows Credentials and Wi-Fi profiles (AES-256-CBC + HMAC-SHA256):' -Confirm
+        if ($null -eq $encPassword) { return }
+    }
+
+    $payload = [PSCustomObject]@{
+        DestinationRoot       = $destRoot
+        Categories            = $selectedCategories.ToArray()
+        SelectedFolders       = $selFolders
+        SelectedDotfiles      = $selDotfiles
+        SelectedAppDataScopes = $selScopes
+        SelectedBrowsers      = $selBrowsers
+        ExcludeSteamGames     = ($ChkBackupExcludeSteamGames.IsChecked -eq $true)
+        ExtraExcludeDirs      = (Split-ExclusionInput -Text $BackupExcludeDirsBox.Text)
+        ExtraExcludeFiles     = (Split-ExclusionInput -Text $BackupExcludeFilesBox.Text)
+        EncryptionPassword    = $encPassword
+        CloseRunningBrowsers  = $closeBrowsers
+        DryRun                = $isDryRun
+    }
+
+    $statusMsg = if ($isDryRun) { 'Previewing backup (Dry-Run)...' } else { "Backing up $($selectedCategories.Count) category(ies) to $destRoot..." }
+    Start-WingetJob -Action 'WinBackup_Run' -Query $payload -Id '' -StatusMsg $statusMsg
+})
+
+# --- Restore & Verify UI Logic ---
+
+function Build-RestoreCategoryCard {
+    param(
+        [string]$CategoryKey,
+        [string]$Title,
+        [string]$Subtitle,
+        [string[]]$SubItems = @(),
+        [string]$SubHeader = '',
+        [string[]]$SubItems2 = @(),
+        [string]$SubHeader2 = ''
+    )
+
+    $card = New-Object System.Windows.Controls.Border
+    $card.Background = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#2D2D30'))
+    $card.BorderBrush = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#3F3F46'))
+    $card.BorderThickness = New-Object System.Windows.Thickness(1)
+    $card.CornerRadius = New-Object System.Windows.CornerRadius(4)
+    $card.Padding = New-Object System.Windows.Thickness(10, 8, 10, 8)
+    $card.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
+
+    $sp = New-Object System.Windows.Controls.StackPanel
+
+    $headerDock = New-Object System.Windows.Controls.DockPanel
+    $masterCb = New-Object System.Windows.Controls.CheckBox
+    $masterCb.Content = $Title
+    $masterCb.Tag = $CategoryKey
+    $masterCb.IsChecked = $true
+    $masterCb.FontWeight = 'SemiBold'
+    $masterCb.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#D4D4D4'))
+    $masterCb.VerticalAlignment = 'Center'
+
+    $subTxt = New-Object System.Windows.Controls.TextBlock
+    $subTxt.Text = $Subtitle
+    $subTxt.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#999999'))
+    $subTxt.FontSize = 11
+    $subTxt.HorizontalAlignment = 'Right'
+    $subTxt.VerticalAlignment = 'Center'
+
+    $headerDock.Children.Add($masterCb) | Out-Null
+    $headerDock.Children.Add($subTxt) | Out-Null
+    $sp.Children.Add($headerDock) | Out-Null
+
+    $subList1 = @()
+    $subList2 = @()
+
+    if ($SubItems.Count -gt 0 -or $SubItems2.Count -gt 0) {
+        $exp = New-Object System.Windows.Controls.Expander
+        $exp.Header = 'Choose specific items to restore'
+        $exp.IsExpanded = $false
+        $exp.Margin = New-Object System.Windows.Thickness(18, 6, 0, 0)
+        $exp.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#CCCCCC'))
+
+        $expBody = New-Object System.Windows.Controls.StackPanel
+        $expBody.Margin = New-Object System.Windows.Thickness(6, 6, 0, 2)
+
+        if ($SubItems.Count -gt 0) {
+            if ($SubHeader) {
+                $h1 = New-Object System.Windows.Controls.TextBlock
+                $h1.Text = $SubHeader
+                $h1.FontWeight = 'SemiBold'
+                $h1.FontSize = 11
+                $h1.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#AAAAAA'))
+                $h1.Margin = New-Object System.Windows.Thickness(0, 0, 0, 4)
+                $expBody.Children.Add($h1) | Out-Null
+            }
+            $wp1 = New-Object System.Windows.Controls.WrapPanel
+            $wp1.Margin = New-Object System.Windows.Thickness(0, 0, 0, 6)
+            foreach ($item in $SubItems) {
+                $cb = New-WBSubCheckBox -Label $item -TagValue $item -Checked $true -Available $true
+                $wp1.Children.Add($cb) | Out-Null
+                $subList1 += $cb
+            }
+            $expBody.Children.Add($wp1) | Out-Null
+        }
+
+        if ($SubItems2.Count -gt 0) {
+            if ($SubHeader2) {
+                $h2 = New-Object System.Windows.Controls.TextBlock
+                $h2.Text = $SubHeader2
+                $h2.FontWeight = 'SemiBold'
+                $h2.FontSize = 11
+                $h2.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#AAAAAA'))
+                $h2.Margin = New-Object System.Windows.Thickness(0, 0, 0, 4)
+                $expBody.Children.Add($h2) | Out-Null
+            }
+            $wp2 = New-Object System.Windows.Controls.WrapPanel
+            foreach ($item in $SubItems2) {
+                $cb = New-WBSubCheckBox -Label $item -TagValue $item -Checked $true -Available $true
+                $wp2.Children.Add($cb) | Out-Null
+                $subList2 += $cb
+            }
+            $expBody.Children.Add($wp2) | Out-Null
+        }
+
+        $exp.Content = $expBody
+        $sp.Children.Add($exp) | Out-Null
+
+        # Sync master <-> sub-item checkboxes
+        $allSubs = @($subList1 + $subList2)
+        $masterCb.Add_Click({
+            if ($script:SyncingRestoreChecks) { return }
+            $script:SyncingRestoreChecks = $true
+            try {
+                $state = ($masterCb.IsChecked -eq $true)
+                foreach ($c in $allSubs) { $c.IsChecked = $state }
+            } finally { $script:SyncingRestoreChecks = $false }
+        }.GetNewClosure())
+
+        foreach ($subCb in $allSubs) {
+            $subCb.Add_Click({
+                if ($script:SyncingRestoreChecks) { return }
+                $script:SyncingRestoreChecks = $true
+                try {
+                    $any = (@($allSubs | Where-Object { $_.IsChecked -eq $true }).Count -gt 0)
+                    $masterCb.IsChecked = $any
+                } finally { $script:SyncingRestoreChecks = $false }
+            }.GetNewClosure())
+        }
+    }
+
+    $card.Child = $sp
+    $RestoreItemsPanel.Children.Add($card) | Out-Null
+
+    return [PSCustomObject]@{
+        MasterCheck = $masterCb
+        SubChecks1  = $subList1
+        SubChecks2  = $subList2
+    }
+}
+
+function Load-SelectedRestoreBackup {
+    param([string]$BackupDir)
+
+    $RestoreItemsPanel.Children.Clear()
+    $script:CurrentRestoreSummary = $null
+    $script:RestoreControlMap = $null
+    $RestoreAppsToolsPanel.Visibility = 'Collapsed'
+    $VerifyBackupBtn.IsEnabled = $false
+    $StartRestoreBtn.IsEnabled = $false
+    $RestoreSelectAllBtn.IsEnabled = $false
+    $RestoreSelectNoneBtn.IsEnabled = $false
+
+    if ([string]::IsNullOrWhiteSpace($BackupDir) -or -not (Test-Path -LiteralPath $BackupDir)) {
+        $RestoreManifestInfoText.Text = 'Select a backup folder above to inspect its contents and choose what to restore.'
+        return
+    }
+
+    try {
+        $summary = Get-BackupContentsSummary -BackupDir $BackupDir
+        $script:CurrentRestoreSummary = $summary
+        $m = $summary.Manifest
+
+        $encLabel = if ($summary.HasAnyEncrypted) { 'Yes (AES-256)' } elseif ($m.encryptedSensitive) { 'Yes' } else { 'No' }
+        $RestoreManifestInfoText.Text = "Created: $($m.createdAt)  |  Source: $($m.source.ComputerName) ($($m.source.UserName))`nOS: $($m.source.OSCaption)  |  Encrypted Sensitive Data: $encLabel"
+
+        if ($summary.HasWingetApps -or $summary.HasAppsSummary) {
+            $RestoreAppsToolsPanel.Visibility = 'Visible'
+            $RestoreLoadQueueBtn.IsEnabled = $summary.HasWingetApps
+            $RestoreOpenSummaryBtn.IsEnabled = $summary.HasAppsSummary
+        }
+
+        $map = @{
+            CategoryChecks = @{}
+            FolderChecks   = @()
+            DotfileChecks  = @()
+            AppDataChecks  = @()
+            BrowserChecks  = @()
+        }
+
+        if ($summary.AvailableCategories -contains 'UserData') {
+            $built = Build-RestoreCategoryCard -CategoryKey 'UserData' -Title 'User Data (Known Folders & Dotfiles)' `
+                -Subtitle "$($summary.UserFolders.Count) folder(s), $($summary.UserDotfiles.Count) dotfile(s)" `
+                -SubItems $summary.UserFolders -SubHeader 'Backed-up Known Folders:' `
+                -SubItems2 $summary.UserDotfiles -SubHeader2 'Backed-up Dotfiles:'
+            $map.CategoryChecks['UserData'] = $built.MasterCheck
+            $map.FolderChecks = $built.SubChecks1
+            $map.DotfileChecks = $built.SubChecks2
+        }
+
+        if ($summary.AvailableCategories -contains 'AppData') {
+            $built = Build-RestoreCategoryCard -CategoryKey 'AppData' -Title 'AppData' `
+                -Subtitle "Scopes: $($summary.AppDataScopes -join ', ')" `
+                -SubItems $summary.AppDataScopes -SubHeader 'Backed-up Scopes:'
+            $map.CategoryChecks['AppData'] = $built.MasterCheck
+            $map.AppDataChecks = $built.SubChecks1
+        }
+
+        if ($summary.AvailableCategories -contains 'BrowserData') {
+            $built = Build-RestoreCategoryCard -CategoryKey 'BrowserData' -Title 'Browser Data' `
+                -Subtitle "Browsers: $($summary.Browsers -join ', ')" `
+                -SubItems $summary.Browsers -SubHeader 'Backed-up Browsers:'
+            $map.CategoryChecks['BrowserData'] = $built.MasterCheck
+            $map.BrowserChecks = $built.SubChecks1
+        }
+
+        if ($summary.AvailableCategories -contains 'Credentials') {
+            $credNote = if ($summary.HasEncryptedCreds) { 'Encrypted (.enc) — password required' } else { 'Unencrypted (.json)' }
+            $built = Build-RestoreCategoryCard -CategoryKey 'Credentials' -Title 'Windows Generic Credentials' -Subtitle $credNote
+            $map.CategoryChecks['Credentials'] = $built.MasterCheck
+        }
+
+        if ($summary.AvailableCategories -contains 'WifiProfiles') {
+            $wifiNote = if ($summary.HasEncryptedWifi) { 'Encrypted (.enc) — password required' } else { 'Unencrypted (.xml)' }
+            $built = Build-RestoreCategoryCard -CategoryKey 'WifiProfiles' -Title 'Wi-Fi Profiles & Keys' -Subtitle $wifiNote
+            $map.CategoryChecks['WifiProfiles'] = $built.MasterCheck
+        }
+
+        if ($summary.AvailableCategories -contains 'InstalledApps') {
+            $appsNote = if ($summary.HasWingetApps) { 'Runs winget import (or use "Load Apps into Install Queue" above)' } else { 'Reference inventory only (no winget-apps.json)' }
+            $built = Build-RestoreCategoryCard -CategoryKey 'InstalledApps' -Title 'Installed Apps (Winget Import)' -Subtitle $appsNote
+            $map.CategoryChecks['InstalledApps'] = $built.MasterCheck
+        }
+
+        if ($map.CategoryChecks.Count -eq 0) {
+            $emptyTxt = New-Object System.Windows.Controls.TextBlock
+            $emptyTxt.Text = 'Manifest loaded, but no restorable category folders were found in this backup.'
+            $emptyTxt.Foreground = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.ColorConverter]::ConvertFromString('#FFB74D'))
+            $RestoreItemsPanel.Children.Add($emptyTxt) | Out-Null
+        }
+
+        $script:RestoreControlMap = $map
+        $VerifyBackupBtn.IsEnabled = $true
+        $StartRestoreBtn.IsEnabled = ($map.CategoryChecks.Count -gt 0)
+        $RestoreSelectAllBtn.IsEnabled = ($map.CategoryChecks.Count -gt 0)
+        $RestoreSelectNoneBtn.IsEnabled = ($map.CategoryChecks.Count -gt 0)
+    }
+    catch {
+        $RestoreManifestInfoText.Text = "Could not load backup: $($_.Exception.Message)"
+    }
+}
+
+function Load-RestoreBackupsFromPath {
+    param([string]$RootPath)
+
+    $RestoreBackupCombo.Items.Clear()
+    $RestoreBackupCombo.IsEnabled = $false
+
+    if ([string]::IsNullOrWhiteSpace($RootPath) -or -not (Test-Path -LiteralPath $RootPath)) {
+        Load-SelectedRestoreBackup -BackupDir ''
+        return
+    }
+
+    $folders = @(Get-BackupFolders -RootDir $RootPath)
+    if ($folders.Count -eq 0) {
+        $RestoreManifestInfoText.Text = "No valid WinBackup folders (containing manifest.json) found in '$RootPath'."
+        $RestoreItemsPanel.Children.Clear()
+        $RestoreAppsToolsPanel.Visibility = 'Collapsed'
+        $VerifyBackupBtn.IsEnabled = $false
+        $StartRestoreBtn.IsEnabled = $false
+        $RestoreSelectAllBtn.IsEnabled = $false
+        $RestoreSelectNoneBtn.IsEnabled = $false
+        return
+    }
+
+    foreach ($f in $folders) {
+        $item = New-Object System.Windows.Controls.ComboBoxItem
+        $item.Content = $f.Name
+        $item.Tag = $f.FullName
+        $RestoreBackupCombo.Items.Add($item) | Out-Null
+    }
+    $RestoreBackupCombo.IsEnabled = $true
+    $RestoreBackupCombo.SelectedIndex = 0
+}
+
+$RestoreBrowseSourceBtn.Add_Click({
+    $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
+    $fbd.Description = 'Select a WinBackup_* folder or parent folder containing backups'
+    if (-not [string]::IsNullOrWhiteSpace($RestoreSourceTextBox.Text) -and (Test-Path -LiteralPath $RestoreSourceTextBox.Text)) {
+        $fbd.SelectedPath = $RestoreSourceTextBox.Text
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($BackupDestTextBox.Text) -and (Test-Path -LiteralPath $BackupDestTextBox.Text)) {
+        $fbd.SelectedPath = $BackupDestTextBox.Text
+    }
+    if ($fbd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $RestoreSourceTextBox.Text = $fbd.SelectedPath
+        Load-RestoreBackupsFromPath -RootPath $fbd.SelectedPath
+    }
+})
+
+$RestoreRefreshBtn.Add_Click({
+    Load-RestoreBackupsFromPath -RootPath $RestoreSourceTextBox.Text.Trim()
+})
+
+$RestoreBackupCombo.Add_SelectionChanged({
+    $sel = $RestoreBackupCombo.SelectedItem
+    if ($sel -and $sel.Tag) {
+        Load-SelectedRestoreBackup -BackupDir ([string]$sel.Tag)
+    }
+})
+
+$RestoreSelectAllBtn.Add_Click({
+    if (-not $script:RestoreControlMap) { return }
+    $script:SyncingRestoreChecks = $true
+    try {
+        foreach ($cb in $script:RestoreControlMap.CategoryChecks.Values) { $cb.IsChecked = $true }
+        foreach ($cb in ($script:RestoreControlMap.FolderChecks + $script:RestoreControlMap.DotfileChecks + $script:RestoreControlMap.AppDataChecks + $script:RestoreControlMap.BrowserChecks)) {
+            $cb.IsChecked = $true
+        }
+    } finally { $script:SyncingRestoreChecks = $false }
+})
+
+$RestoreSelectNoneBtn.Add_Click({
+    if (-not $script:RestoreControlMap) { return }
+    $script:SyncingRestoreChecks = $true
+    try {
+        foreach ($cb in $script:RestoreControlMap.CategoryChecks.Values) { $cb.IsChecked = $false }
+        foreach ($cb in ($script:RestoreControlMap.FolderChecks + $script:RestoreControlMap.DotfileChecks + $script:RestoreControlMap.AppDataChecks + $script:RestoreControlMap.BrowserChecks)) {
+            $cb.IsChecked = $false
+        }
+    } finally { $script:SyncingRestoreChecks = $false }
+})
+
+$RestoreOpenSummaryBtn.Add_Click({
+    if ($script:CurrentRestoreSummary -and $script:CurrentRestoreSummary.HasAppsSummary) {
+        Start-Process -FilePath $script:CurrentRestoreSummary.AppsSummaryPath
+    }
+})
+
+$RestoreLoadQueueBtn.Add_Click({
+    if (-not $script:CurrentRestoreSummary -or -not $script:CurrentRestoreSummary.HasWingetApps) { return }
+    $pkgs = @(Get-WingetPackagesFromBackup -WingetJsonPath $script:CurrentRestoreSummary.WingetAppsPath)
+    if ($pkgs.Count -eq 0) {
+        [System.Windows.MessageBox]::Show('No packages were found in winget-apps.json.', 'Install Queue', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+        return
+    }
+
+    $added = 0
+    foreach ($p in $pkgs) {
+        $exists = $false
+        foreach ($q in $script:InstallQueue) {
+            if ($q.Id -eq $p.Id) { $exists = $true; break }
+        }
+        if (-not $exists) {
+            $script:InstallQueue.Add([PSCustomObject]@{ Name = $p.Name; Id = $p.Id; Version = $p.Version; Manager = 'Winget' })
+            $added++
+        }
+    }
+
+    $StatusText.Text = "Added $added package(s) from backup to Install Queue."
+    $go = [System.Windows.MessageBox]::Show("Added $added package(s) (out of $($pkgs.Count)) from backup into the Discover / Install Queue.`n`nSwitch to the Discover / Install tab to review and install them?", 'Loaded into Install Queue', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+    if ($go -eq 'Yes' -and $DiscoverTab.IsEnabled) {
+        $MainTabs.SelectedItem = $DiscoverTab
+    }
+})
+
+$VerifyBackupBtn.Add_Click({
+    if (-not $script:CurrentRestoreSummary) { return }
+    $encPassword = $null
+    if ($script:CurrentRestoreSummary.HasAnyEncrypted) {
+        $ask = [System.Windows.MessageBox]::Show('Encrypted sensitive files were detected in this backup. Test your decryption password during verification?', 'Verify Encryption Password', [System.Windows.MessageBoxButton]::YesNoCancel, [System.Windows.MessageBoxImage]::Question)
+        if ($ask -eq 'Cancel') { return }
+        if ($ask -eq 'Yes') {
+            $encPassword = Show-WinBackupPasswordDialog -Title 'Verify Encryption Password' -Prompt 'Enter the backup encryption password to test decryption:'
+            if ($null -eq $encPassword) { return }
+        }
+    }
+
+    $payload = [PSCustomObject]@{
+        BackupDir          = $script:CurrentRestoreSummary.BackupDir
+        EncryptionPassword = $encPassword
+    }
+    Start-WingetJob -Action 'WinBackup_Verify' -Query $payload -Id '' -StatusMsg "Verifying backup..."
+})
+
+$StartRestoreBtn.Add_Click({
+    if (-not $script:CurrentRestoreSummary -or -not $script:RestoreControlMap) { return }
+
+    $map = $script:RestoreControlMap
+    $selectedCategories = New-Object System.Collections.Generic.List[string]
+    $selFolders  = @($map.FolderChecks  | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selDotfiles = @($map.DotfileChecks | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selScopes   = @($map.AppDataChecks | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+    $selBrowsers = @($map.BrowserChecks | Where-Object { $_.IsChecked -eq $true } | ForEach-Object { [string]$_.Tag })
+
+    if ($map.CategoryChecks.ContainsKey('UserData') -and ($map.CategoryChecks['UserData'].IsChecked -eq $true) -and ($selFolders.Count -gt 0 -or $selDotfiles.Count -gt 0)) { $selectedCategories.Add('UserData') }
+    if ($map.CategoryChecks.ContainsKey('AppData') -and ($map.CategoryChecks['AppData'].IsChecked -eq $true) -and ($selScopes.Count -gt 0)) { $selectedCategories.Add('AppData') }
+    if ($map.CategoryChecks.ContainsKey('BrowserData') -and ($map.CategoryChecks['BrowserData'].IsChecked -eq $true) -and ($selBrowsers.Count -gt 0)) { $selectedCategories.Add('BrowserData') }
+    if ($map.CategoryChecks.ContainsKey('Credentials') -and ($map.CategoryChecks['Credentials'].IsChecked -eq $true)) { $selectedCategories.Add('Credentials') }
+    if ($map.CategoryChecks.ContainsKey('WifiProfiles') -and ($map.CategoryChecks['WifiProfiles'].IsChecked -eq $true)) { $selectedCategories.Add('WifiProfiles') }
+    if ($map.CategoryChecks.ContainsKey('InstalledApps') -and ($map.CategoryChecks['InstalledApps'].IsChecked -eq $true)) { $selectedCategories.Add('InstalledApps') }
+
+    if ($selectedCategories.Count -eq 0) {
+        [System.Windows.MessageBox]::Show('Please select at least one category or item to restore.', 'Nothing Selected', [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning) | Out-Null
+        return
+    }
+
+    $policyItem = $RestoreConflictPolicyCombo.SelectedItem
+    $policy = if ($policyItem) { [string]$policyItem.Content } else { 'BackupBeforeOverwrite' }
+    $isDryRun = ($ChkRestoreDryRun.IsChecked -eq $true)
+
+    if (-not $isDryRun) {
+        $confirm = [System.Windows.MessageBox]::Show(
+            "Start LIVE restore of:`n  $($selectedCategories -join ', ')`n`nConflict Policy: $policy`nBackup: $($script:CurrentRestoreSummary.BackupDir)`n`nProceed?",
+            'Confirm Restore',
+            [System.Windows.MessageBoxButton]::YesNo,
+            [System.Windows.MessageBoxImage]::Warning
+        )
+        if ($confirm -ne 'Yes') { return }
+    }
+
+    $closeBrowsers = $false
+    if (($selectedCategories -contains 'BrowserData') -and -not $isDryRun) {
+        $runningProcs = Get-RunningBrowserProcesses -BrowserNames $selBrowsers
+        if ($runningProcs.Count -gt 0) {
+            $choice = Show-RunningBrowsersDialog -RunningProcesses $runningProcs
+            if ($choice -eq 'Cancel') { return }
+            $closeBrowsers = ($choice -eq 'Close')
+        }
+    }
+
+    $needsDecrypt = (($selectedCategories -contains 'Credentials') -and $script:CurrentRestoreSummary.HasEncryptedCreds) -or
+                    (($selectedCategories -contains 'WifiProfiles') -and $script:CurrentRestoreSummary.HasEncryptedWifi)
+    $encPassword = $null
+    if ($needsDecrypt) {
+        $encPassword = Show-WinBackupPasswordDialog -Title 'Decrypt Sensitive Backup Data' -Prompt 'Enter the encryption password for this backup:'
+        if ($null -eq $encPassword) { return }
+    }
+
+    $payload = [PSCustomObject]@{
+        BackupDir             = $script:CurrentRestoreSummary.BackupDir
+        Categories            = $selectedCategories.ToArray()
+        SelectedFolders       = $selFolders
+        SelectedDotfiles      = $selDotfiles
+        SelectedAppDataScopes = $selScopes
+        SelectedBrowsers      = $selBrowsers
+        ConflictPolicy        = $policy
+        EncryptionPassword    = $encPassword
+        CloseRunningBrowsers  = $closeBrowsers
+        DryRun                = $isDryRun
+    }
+
+    $statusMsg = if ($isDryRun) { 'Previewing restore (Dry-Run)...' } else { "Restoring $($selectedCategories.Count) category(ies)..." }
+    Start-WingetJob -Action 'WinBackup_Restore' -Query $payload -Id '' -StatusMsg $statusMsg
+})
+
+#endregion
+
 # --- Auto-Load Installed Apps on Startup (Non-Blocking) ---
 $Window.Add_Loaded({
     $timer.Start()
     Read-OptimizeStates
+    Populate-BackupItemsUi
 
     # Avoid blocking the WPF UI thread on startup; reflect NIC state immediately while background poller verifies internet
     $script:IsOnline = [System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()
@@ -3727,6 +7906,10 @@ $Window.ShowDialog() | Out-Null
 # Clean shutdown of timers, running jobs, and background runspaces
 try { $timer.Stop() } catch {}
 $syncHash.StopPoller = $true
+$syncHash.CancelRequested = $true
+if ($syncHash.ActiveChildPid) {
+    try { Stop-Process -Id $syncHash.ActiveChildPid -Force -ErrorAction SilentlyContinue } catch {}
+}
 
 if ($script:psInstance) {
     try { $script:psInstance.BeginStop($null, $null) | Out-Null } catch {}
