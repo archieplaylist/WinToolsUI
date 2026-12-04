@@ -191,6 +191,10 @@ function ConvertFrom-WingetOutput {
                 Manager          = "Winget"
                 UninstallCommand = $null
                 IsSelected       = $false
+                IsHeldLocal      = $false
+                IsPinnedNative   = $false
+                IsHeld           = $false
+                HoldStatus       = ""
             })
         }
     }
@@ -215,6 +219,10 @@ function ConvertFrom-ChocoOutput {
                 Manager          = "Chocolatey"
                 UninstallCommand = $null
                 IsSelected       = $false
+                IsHeldLocal      = $false
+                IsPinnedNative   = $false
+                IsHeld           = $false
+                HoldStatus       = ""
             })
         }
     }
@@ -371,6 +379,299 @@ function Get-SafeLeftoverPaths {
         }
     }
     return @($leftovers)
+}
+
+function ConvertFrom-WingetPinOutput {
+    param($RawLines)
+    $pins = @{}
+    if (-not $RawLines) { return $pins }
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($r in @($RawLines)) {
+        if ($null -ne $r) {
+            $clean = ($r.ToString() -replace "\x1B\[[0-9;]*[a-zA-Z]", "")
+            if ($clean.Contains("`r")) {
+                $segments = $clean -split "`r"
+                $clean = $segments[$segments.Count - 1]
+            }
+            $lines.Add($clean)
+        }
+    }
+
+    $headerIdx = -1
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match "^-{5,}") {
+            $headerIdx = $i - 1
+            break
+        }
+    }
+    if ($headerIdx -lt 0) { return $pins }
+
+    $headerLine = $lines[$headerIdx]
+    $colIndices = [System.Collections.Generic.List[int]]::new()
+    $colNames   = [System.Collections.Generic.List[string]]::new()
+    $headerMatches = [regex]::Matches($headerLine, '\S+(?: \S+)*')
+    foreach ($m in $headerMatches) {
+        $textVal = $m.Value
+        $splitMatch = [regex]::Match($textVal, '^(.+?)\s+(Source|Quelle|Origen|Origine|Pin type)$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($splitMatch.Success) {
+            $colIndices.Add($m.Index)
+            $colNames.Add($splitMatch.Groups[1].Value.Trim().ToLowerInvariant())
+            $colIndices.Add($m.Index + $splitMatch.Groups[2].Index)
+            $colNames.Add($splitMatch.Groups[2].Value.Trim().ToLowerInvariant())
+        } else {
+            $colIndices.Add($m.Index)
+            $colNames.Add($textVal.Trim().ToLowerInvariant())
+        }
+    }
+
+    if ($colIndices.Count -lt 2) { return $pins }
+
+    $idCol = 1
+    $pinTypeCol = -1
+    for ($c = 0; $c -lt $colNames.Count; $c++) {
+        $h = $colNames[$c]
+        if ($h -eq 'id') { $idCol = $c }
+        elseif ($pinTypeCol -lt 0 -and $h -match 'pin') { $pinTypeCol = $c }
+    }
+
+    for ($i = $headerIdx + 2; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+
+        $cols = [System.Collections.Generic.List[string]]::new()
+        for ($c = 0; $c -lt $colIndices.Count; $c++) {
+            $start = $colIndices[$c]
+            if ($start -ge $line.Length) {
+                $cols.Add("")
+            } else {
+                $len = if ($c -eq $colIndices.Count - 1) { $line.Length - $start } else { $colIndices[$c + 1] - $start }
+                if ($start + $len -gt $line.Length) { $len = $line.Length - $start }
+                $val = $line.Substring($start, $len).Trim()
+                $val = $val -replace '(\u0393\u00C7\u00AA)+$', ''
+                $val = $val -replace '(\u0393\u00C7\u00F6)+$', ''
+                $val = $val -replace '\u2026+$', ''
+                $cols.Add($val.Trim())
+            }
+        }
+
+        if ($idCol -lt $cols.Count -and -not [string]::IsNullOrWhiteSpace($cols[$idCol])) {
+            $pkgId = $cols[$idCol]
+            $pinType = if ($pinTypeCol -ge 0 -and $pinTypeCol -lt $cols.Count -and -not [string]::IsNullOrWhiteSpace($cols[$pinTypeCol])) {
+                $cols[$pinTypeCol]
+            } else {
+                "Pinning"
+            }
+            $pins[$pkgId.ToLowerInvariant()] = $pinType
+        }
+    }
+    return $pins
+}
+
+function ConvertFrom-ChocoPinOutput {
+    param($RawLines)
+    $pins = @{}
+    foreach ($line in @($RawLines)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -notmatch '\|') { continue }
+        $parts = $line -split '\|'
+        if ($parts.Count -ge 1 -and -not [string]::IsNullOrWhiteSpace($parts[0])) {
+            $pkgId = $parts[0].Trim()
+            $ver = if ($parts.Count -ge 2) { $parts[1].Trim() } else { "" }
+            $pins[$pkgId.ToLowerInvariant()] = $ver
+        }
+    }
+    return $pins
+}
+
+function Get-HeldAppsConfigPath {
+    param([string]$OverridePath)
+    if (-not [string]::IsNullOrWhiteSpace($OverridePath)) { return $OverridePath }
+    $baseDir = if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) { $env:APPDATA } else { [Environment]::GetFolderPath('ApplicationData') }
+    return (Join-Path (Join-Path $baseDir 'WinToolsUI') 'held-apps.json')
+}
+
+function Get-HeldAppKey {
+    param(
+        [string]$Id,
+        [string]$Manager = "Winget"
+    )
+    $normId = if ($null -ne $Id) { $Id.Trim().ToLowerInvariant() } else { "" }
+    $normMgr = if (-not [string]::IsNullOrWhiteSpace($Manager)) { $Manager.Trim().ToLowerInvariant() } else { "winget" }
+    return "$normMgr|$normId"
+}
+
+function Get-HeldAppsConfig {
+    param([string]$Path)
+    $cfgPath = Get-HeldAppsConfigPath -OverridePath $Path
+    $defaultCfg = [PSCustomObject]@{
+        Version       = 1
+        SyncNativePin = $false
+        HeldApps      = @()
+    }
+    if (-not (Test-Path -LiteralPath $cfgPath)) { return $defaultCfg }
+    try {
+        $raw = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $defaultCfg }
+        $parsed = $raw | ConvertFrom-Json
+        if ($null -eq $parsed) { return $defaultCfg }
+
+        $syncPin = $false
+        if ($parsed.PSObject.Properties['syncNativePin']) { $syncPin = [bool]$parsed.syncNativePin }
+        elseif ($parsed.PSObject.Properties['SyncNativePin']) { $syncPin = [bool]$parsed.SyncNativePin }
+
+        $entries = [System.Collections.Generic.List[psobject]]::new()
+        $rawList = if ($parsed.PSObject.Properties['heldApps']) { $parsed.heldApps } elseif ($parsed.PSObject.Properties['HeldApps']) { $parsed.HeldApps } else { @() }
+        foreach ($e in @($rawList)) {
+            if ($null -eq $e) { continue }
+            $eid = if ($e.PSObject.Properties['Id']) { [string]$e.Id } else { "" }
+            if ([string]::IsNullOrWhiteSpace($eid)) { continue }
+            $emgr = if ($e.PSObject.Properties['Manager'] -and -not [string]::IsNullOrWhiteSpace([string]$e.Manager)) { [string]$e.Manager } else { "Winget" }
+            $ename = if ($e.PSObject.Properties['Name']) { [string]$e.Name } else { $eid }
+            $eheldAt = if ($e.PSObject.Properties['HeldAt']) { [string]$e.HeldAt } else { "" }
+            $entries.Add([PSCustomObject]@{
+                Id      = $eid
+                Manager = $emgr
+                Name    = $ename
+                HeldAt  = $eheldAt
+            })
+        }
+        return [PSCustomObject]@{
+            Version       = 1
+            SyncNativePin = $syncPin
+            HeldApps      = @($entries)
+        }
+    } catch {
+        return $defaultCfg
+    }
+}
+
+function Save-HeldAppsConfig {
+    param(
+        [Parameter(Mandatory = $true)]$Config,
+        [string]$Path
+    )
+    $cfgPath = Get-HeldAppsConfigPath -OverridePath $Path
+    $parentDir = Split-Path -Parent $cfgPath
+    if (-not [string]::IsNullOrWhiteSpace($parentDir) -and -not (Test-Path -LiteralPath $parentDir)) {
+        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+    }
+    $cleanList = @()
+    foreach ($e in @($Config.HeldApps)) {
+        if ($null -eq $e -or [string]::IsNullOrWhiteSpace([string]$e.Id)) { continue }
+        $cleanList += [ordered]@{
+            Id      = [string]$e.Id
+            Manager = if (-not [string]::IsNullOrWhiteSpace([string]$e.Manager)) { [string]$e.Manager } else { "Winget" }
+            Name    = if (-not [string]::IsNullOrWhiteSpace([string]$e.Name)) { [string]$e.Name } else { [string]$e.Id }
+            HeldAt  = if (-not [string]::IsNullOrWhiteSpace([string]$e.HeldAt)) { [string]$e.HeldAt } else { [DateTime]::UtcNow.ToString("o") }
+        }
+    }
+    $doc = [ordered]@{
+        version       = 1
+        syncNativePin = [bool]$Config.SyncNativePin
+        heldApps      = $cleanList
+    }
+    $json = $doc | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($cfgPath, $json, [System.Text.UTF8Encoding]::new($false))
+    return $cfgPath
+}
+
+function Apply-HeldStateToApps {
+    param(
+        $Apps,
+        $HeldConfig,
+        [hashtable]$NativeWingetPins = $null,
+        [hashtable]$NativeChocoPins = $null
+    )
+    $localKeySet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if ($null -ne $HeldConfig -and $null -ne $HeldConfig.HeldApps) {
+        foreach ($entry in @($HeldConfig.HeldApps)) {
+            if ($null -eq $entry -or [string]::IsNullOrWhiteSpace([string]$entry.Id)) { continue }
+            $null = $localKeySet.Add((Get-HeldAppKey -Id $entry.Id -Manager $entry.Manager))
+        }
+    }
+
+    foreach ($app in @($Apps)) {
+        if ($null -eq $app) { continue }
+        $mgr = if ($app.PSObject.Properties['Manager'] -and -not [string]::IsNullOrWhiteSpace([string]$app.Manager)) { [string]$app.Manager } else { "Winget" }
+        $key = Get-HeldAppKey -Id ([string]$app.Id) -Manager $mgr
+        $isLocal = $localKeySet.Contains($key)
+
+        $isNative = $false
+        if ($null -ne $NativeWingetPins -and $mgr -eq 'Winget') {
+            $isNative = $NativeWingetPins.ContainsKey(([string]$app.Id).ToLowerInvariant())
+        } elseif ($null -ne $NativeChocoPins -and $mgr -eq 'Chocolatey') {
+            $isNative = $NativeChocoPins.ContainsKey(([string]$app.Id).ToLowerInvariant())
+        } elseif ($app.PSObject.Properties['IsPinnedNative']) {
+            $isNative = [bool]$app.IsPinnedNative
+        }
+
+        $isHeld = ($isLocal -or $isNative)
+        $status = if ($isLocal -and $isNative) {
+            "Held + Pinned"
+        } elseif ($isLocal) {
+            "Held"
+        } elseif ($isNative) {
+            "Pinned (Native)"
+        } else {
+            ""
+        }
+
+        if ($app.PSObject.Properties['IsHeldLocal']) { $app.IsHeldLocal = $isLocal } else { $app | Add-Member -NotePropertyName IsHeldLocal -NotePropertyValue $isLocal }
+        if ($app.PSObject.Properties['IsPinnedNative']) { $app.IsPinnedNative = $isNative } else { $app | Add-Member -NotePropertyName IsPinnedNative -NotePropertyValue $isNative }
+        if ($app.PSObject.Properties['IsHeld']) { $app.IsHeld = $isHeld } else { $app | Add-Member -NotePropertyName IsHeld -NotePropertyValue $isHeld }
+        if ($app.PSObject.Properties['HoldStatus']) { $app.HoldStatus = $status } else { $app | Add-Member -NotePropertyName HoldStatus -NotePropertyValue $status }
+    }
+    return @($Apps)
+}
+
+function Get-FilteredInstalledApps {
+    param(
+        $Apps,
+        [string]$SearchText = "",
+        [string]$FilterMode = "All"
+    )
+    if ($null -eq $Apps) { return ,@() }
+    $result = @($Apps)
+    if ($FilterMode -eq 'Updates') {
+        $result = @($result | Where-Object { $_.HasUpdate -eq $true })
+    } elseif ($FilterMode -eq 'Held') {
+        $result = @($result | Where-Object { $_.IsHeld -eq $true })
+    }
+    if (-not [string]::IsNullOrWhiteSpace($SearchText)) {
+        $result = @($result | Where-Object { $_.Name -like "*$SearchText*" -or $_.Id -like "*$SearchText*" })
+    }
+    return ,@($result)
+}
+
+function Resolve-UpdateTargets {
+    param(
+        $Candidates,
+        [switch]$RequireHasUpdate
+    )
+    $updatable = [System.Collections.Generic.List[psobject]]::new()
+    $skippedHeld = [System.Collections.Generic.List[psobject]]::new()
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($app in @($Candidates)) {
+        if ($null -eq $app) { continue }
+        if ($RequireHasUpdate -and -not ($app.HasUpdate -eq $true)) { continue }
+        $mgr = if ($app.PSObject.Properties['Manager'] -and -not [string]::IsNullOrWhiteSpace([string]$app.Manager)) { [string]$app.Manager } else { "Winget" }
+        $key = Get-HeldAppKey -Id ([string]$app.Id) -Manager $mgr
+        if (-not $seen.Add($key)) { continue }
+
+        $isHeld = ($app.PSObject.Properties['IsHeld'] -and [bool]$app.IsHeld)
+        if ($isHeld) {
+            $skippedHeld.Add($app)
+        } else {
+            $updatable.Add($app)
+        }
+    }
+
+    return [PSCustomObject]@{
+        Updatable   = @($updatable)
+        SkippedHeld = @($skippedHeld)
+    }
 }
 
 #endregion
@@ -1881,7 +2182,7 @@ function Get-JobConflictGroup {
         { $_ -in @('Search', 'Installed', 'ShowDetails', 'WinBackup_Verify', 'ScanOptimizeStates') } {
             return 'None'
         }
-        { $_ -in @('Install', 'Uninstall', 'Update', 'UtilWingetRepair', 'UtilInstallChoco') } {
+        { $_ -in @('Install', 'Uninstall', 'Update', 'PinSync', 'UtilWingetRepair', 'UtilInstallChoco') } {
             return 'PackageManager'
         }
         { $_ -in @('WinBackup_Run', 'WinBackup_Restore') } {
@@ -5091,10 +5392,16 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                         <RowDefinition Height="*"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
-                    <StackPanel Orientation="Horizontal" Grid.Row="0" Margin="0,0,0,10">
-                        <TextBox Name="SearchInstalledBox" Width="300" Margin="0,0,10,0" Padding="5" VerticalContentAlignment="Center"/>
-                        <Button Name="RefreshInstalledBtn" Content="Load Installed &amp; Check Updates" Padding="5" Width="220" Margin="0,0,10,0"/>
-                    </StackPanel>
+                    <WrapPanel Grid.Row="0" Margin="0,0,0,10" VerticalAlignment="Center">
+                        <TextBox Name="SearchInstalledBox" Width="230" Margin="0,0,10,5" Padding="5" VerticalContentAlignment="Center"/>
+                        <ComboBox Name="InstalledFilterCombo" Width="140" Margin="0,0,10,5" SelectedIndex="0" VerticalContentAlignment="Center">
+                            <ComboBoxItem Content="All Apps" Tag="All"/>
+                            <ComboBoxItem Content="Updates Available" Tag="Updates"/>
+                            <ComboBoxItem Content="Held Only" Tag="Held"/>
+                        </ComboBox>
+                        <Button Name="RefreshInstalledBtn" Content="Load Installed &amp; Check Updates" Padding="5" Width="210" Margin="0,0,12,5"/>
+                        <CheckBox Name="SyncNativePinCheck" Content="Sync native pin (winget/choco)" IsChecked="False" VerticalAlignment="Center" Margin="0,0,0,5" Foreground="{StaticResource TextForeground}" ToolTip="When checked, holding or unholding an app also runs winget pin or choco pin so updates stay blocked outside WinToolsUI."/>
+                    </WrapPanel>
                     
                     <TabControl Name="InstalledTabs" Grid.Row="1" Margin="0,5,0,0">
                         <TabItem Header="Desktop / External Apps">
@@ -5104,6 +5411,9 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                         <Style.Triggers>
                                             <DataTrigger Binding="{Binding HasUpdate}" Value="True">
                                                 <Setter Property="Background" Value="#2A4032"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding IsHeld}" Value="True">
+                                                <Setter Property="Background" Value="#4A3B1F"/>
                                             </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
@@ -5121,12 +5431,16 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                     <DataGridTextColumn Header="ID" Binding="{Binding Id}" Width="1.5*" IsReadOnly="True"/>
                                     <DataGridTextColumn Header="Current Version" Binding="{Binding Version}" Width="*" IsReadOnly="True"/>
                                     <DataGridTextColumn Header="Available Update" Binding="{Binding Extra}" Width="*" IsReadOnly="True"/>
+                                    <DataGridTextColumn Header="Hold" Binding="{Binding HoldStatus}" Width="105" IsReadOnly="True"/>
                                     <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="*" IsReadOnly="True"/>
                                 </DataGrid.Columns>
                                 <DataGrid.ContextMenu>
                                     <ContextMenu>
                                         <MenuItem Name="InstalledMenuDetails" Header="Show App Details..." />
                                         <MenuItem Name="InstalledMenuCopyId" Header="Copy App ID" />
+                                        <Separator/>
+                                        <MenuItem Name="InstalledMenuHoldToggle" Header="Hold / Unhold Updates" />
+                                        <Separator/>
                                         <MenuItem Name="InstalledMenuUninstall" Header="Uninstall" />
                                     </ContextMenu>
                                 </DataGrid.ContextMenu>
@@ -5140,6 +5454,9 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                             <DataTrigger Binding="{Binding HasUpdate}" Value="True">
                                                 <Setter Property="Background" Value="#2A4032"/>
                                             </DataTrigger>
+                                            <DataTrigger Binding="{Binding IsHeld}" Value="True">
+                                                <Setter Property="Background" Value="#4A3B1F"/>
+                                            </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
                                 </DataGrid.RowStyle>
@@ -5156,12 +5473,16 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                     <DataGridTextColumn Header="ID" Binding="{Binding Id}" Width="1.5*" IsReadOnly="True"/>
                                     <DataGridTextColumn Header="Current Version" Binding="{Binding Version}" Width="*" IsReadOnly="True"/>
                                     <DataGridTextColumn Header="Available Update" Binding="{Binding Extra}" Width="*" IsReadOnly="True"/>
+                                    <DataGridTextColumn Header="Hold" Binding="{Binding HoldStatus}" Width="105" IsReadOnly="True"/>
                                     <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="*" IsReadOnly="True"/>
                                 </DataGrid.Columns>
                                 <DataGrid.ContextMenu>
                                     <ContextMenu>
                                         <MenuItem Name="WindowsAppsMenuDetails" Header="Show App Details..." />
                                         <MenuItem Name="WindowsAppsMenuCopyId" Header="Copy App ID" />
+                                        <Separator/>
+                                        <MenuItem Name="WindowsAppsMenuHoldToggle" Header="Hold / Unhold Updates" />
+                                        <Separator/>
                                         <MenuItem Name="WindowsAppsMenuUninstall" Header="Uninstall" />
                                     </ContextMenu>
                                 </DataGrid.ContextMenu>
@@ -5170,12 +5491,13 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                     </TabControl>
 
                     <WrapPanel Grid.Row="2" Margin="0,10,0,0" HorizontalAlignment="Right">
-                        <Button Name="SelectAllInstalledBtn" Content="Select All" Padding="8" Width="90" Margin="0,0,10,5"/>
-                        <Button Name="DeselectAllInstalledBtn" Content="Deselect" Padding="8" Width="90" Margin="0,0,10,5"/>
-                        <CheckBox Name="CreateRestorePointUpdateCheck" Content="Create Restore Point" IsChecked="False" VerticalAlignment="Center" Margin="0,0,15,5" Foreground="{StaticResource TextForeground}"/>
-                        <Button Name="UninstallBtn" Content="Uninstall Selected" Padding="8" Width="140" Foreground="#FF6B6B" FontWeight="Bold" Margin="0,0,10,5"/>
-                        <Button Name="UpdateBtn" Content="Update Selected" Padding="8" Width="140" Foreground="#6BA4FF" FontWeight="Bold" Margin="0,0,10,5"/>
-                        <Button Name="UpdateAllBtn" Content="Update All Apps" Padding="8" Width="140" Foreground="#73D96B" FontWeight="Bold" Margin="0,0,0,5"/>
+                        <Button Name="SelectAllInstalledBtn" Content="Select All" Padding="8" Width="85" Margin="0,0,8,5"/>
+                        <Button Name="DeselectAllInstalledBtn" Content="Deselect" Padding="8" Width="80" Margin="0,0,8,5"/>
+                        <Button Name="HoldToggleBtn" Content="Hold / Unhold" Padding="8" Width="115" Foreground="#F0B429" FontWeight="Bold" Margin="0,0,10,5"/>
+                        <CheckBox Name="CreateRestorePointUpdateCheck" Content="Create Restore Point" IsChecked="False" VerticalAlignment="Center" Margin="0,0,12,5" Foreground="{StaticResource TextForeground}"/>
+                        <Button Name="UninstallBtn" Content="Uninstall Selected" Padding="8" Width="135" Foreground="#FF6B6B" FontWeight="Bold" Margin="0,0,8,5"/>
+                        <Button Name="UpdateBtn" Content="Update Selected" Padding="8" Width="130" Foreground="#6BA4FF" FontWeight="Bold" Margin="0,0,8,5"/>
+                        <Button Name="UpdateAllBtn" Content="Update All Apps" Padding="8" Width="130" Foreground="#73D96B" FontWeight="Bold" Margin="0,0,0,5"/>
                     </WrapPanel>
                 </Grid>
             </TabItem>
@@ -6756,20 +7078,30 @@ if ($script:WingetMissing) {
 $RefreshInstalledBtn = $Window.FindName("RefreshInstalledBtn")
 $SelectAllInstalledBtn = $Window.FindName("SelectAllInstalledBtn")
 $DeselectAllInstalledBtn = $Window.FindName("DeselectAllInstalledBtn")
+$HoldToggleBtn = $Window.FindName("HoldToggleBtn")
 $UninstallBtn = $Window.FindName("UninstallBtn")
 $UpdateBtn = $Window.FindName("UpdateBtn")
 $UpdateAllBtn = $Window.FindName("UpdateAllBtn")
 $SearchInstalledBox = $Window.FindName("SearchInstalledBox")
+$InstalledFilterCombo = $Window.FindName("InstalledFilterCombo")
+$SyncNativePinCheck = $Window.FindName("SyncNativePinCheck")
 $InstalledTabs = $Window.FindName("InstalledTabs")
 $InstalledGrid = $Window.FindName("InstalledGrid")
 $InstalledMenuDetails = $Window.FindName("InstalledMenuDetails")
 $InstalledMenuCopyId = $Window.FindName("InstalledMenuCopyId")
+$InstalledMenuHoldToggle = $Window.FindName("InstalledMenuHoldToggle")
 $InstalledMenuUninstall = $Window.FindName("InstalledMenuUninstall")
 
 $WindowsAppsGrid = $Window.FindName("WindowsAppsGrid")
 $WindowsAppsMenuDetails = $Window.FindName("WindowsAppsMenuDetails")
 $WindowsAppsMenuCopyId = $Window.FindName("WindowsAppsMenuCopyId")
+$WindowsAppsMenuHoldToggle = $Window.FindName("WindowsAppsMenuHoldToggle")
 $WindowsAppsMenuUninstall = $Window.FindName("WindowsAppsMenuUninstall")
+
+$script:HeldAppsConfig = Get-HeldAppsConfig
+if ($SyncNativePinCheck) {
+    $SyncNativePinCheck.IsChecked = [bool]$script:HeldAppsConfig.SyncNativePin
+}
 
 $LogExpander = $Window.FindName("LogExpander")
 $LogTextBox = $Window.FindName("LogTextBox")
@@ -6897,6 +7229,8 @@ function New-WorkerRunspacePool {
         'ConvertFrom-WingetOutput',
         'ConvertFrom-ChocoOutput',
         'ConvertFrom-ChocoOutdated',
+        'ConvertFrom-WingetPinOutput',
+        'ConvertFrom-ChocoPinOutput',
         'Split-CommandLine',
         'Get-OptProp',
         'Get-OptimizeCategoryDefinitions',
@@ -7131,14 +7465,30 @@ $bgJobBlock = {
             }
             'Installed' {
                 $combinedResults = @()
-                $hasChoco = [bool](Get-Command choco -ErrorAction SilentlyContinue)
+                $hasWinget = [bool](Get-Command winget -ErrorAction SilentlyContinue)
+                $hasChoco  = [bool](Get-Command choco -ErrorAction SilentlyContinue)
 
-                # Launch Chocolatey list & outdated in parallel while Winget list (or native scan) runs
+                # Launch Winget pins and Chocolatey list/outdated/pins in parallel while Winget list (or native scan) runs
+                $wingetPinPs = $null; $wingetPinAsync = $null
                 $chocoListPs = $null; $chocoListAsync = $null
-                $chocoOutPs = $null;  $chocoOutAsync = $null
+                $chocoOutPs  = $null; $chocoOutAsync  = $null
+                $chocoPinPs  = $null; $chocoPinAsync  = $null
+
+                if ($hasWinget -and $Hash.RunspacePool) {
+                    $wingetPinPs = [PowerShell]::Create().AddScript({
+                        $raw = [System.Collections.Generic.List[string]]::new()
+                        try {
+                            & winget pin list --disable-interactivity 2>&1 | ForEach-Object { $raw.Add($_.ToString()) }
+                        } catch {}
+                        return (ConvertFrom-WingetPinOutput $raw)
+                    })
+                    $wingetPinPs.RunspacePool = $Hash.RunspacePool
+                    $wingetPinAsync = $wingetPinPs.BeginInvoke()
+                }
+
                 if ($hasChoco -and $Hash.RunspacePool) {
                     $chocoListArgs = Get-ChocoListArgs
-                    $Hash.LogQueue.Enqueue(">>> Executing (parallel): choco $($chocoListArgs -join ' ') & choco outdated")
+                    $Hash.LogQueue.Enqueue(">>> Executing (parallel): choco $($chocoListArgs -join ' ') & choco outdated & choco pin list")
                     $chocoListPs = [PowerShell]::Create().AddScript({
                         param($cArgs)
                         $raw = [System.Collections.Generic.List[string]]::new()
@@ -7155,11 +7505,21 @@ $bgJobBlock = {
                     })
                     $chocoOutPs.RunspacePool = $Hash.RunspacePool
                     $chocoOutAsync = $chocoOutPs.BeginInvoke()
+
+                    $chocoPinPs = [PowerShell]::Create().AddScript({
+                        $raw = [System.Collections.Generic.List[string]]::new()
+                        try {
+                            & choco pin list -r 2>&1 | ForEach-Object { $raw.Add($_.ToString()) }
+                        } catch {}
+                        return (ConvertFrom-ChocoPinOutput $raw)
+                    })
+                    $chocoPinPs.RunspacePool = $Hash.RunspacePool
+                    $chocoPinAsync = $chocoPinPs.BeginInvoke()
                 }
 
                 try {
                     # 1. Fetch Winget Packages (or Fallback to Native)
-                    if (Get-Command winget -ErrorAction SilentlyContinue) {
+                    if ($hasWinget) {
                         $rawWinget = [System.Collections.Generic.List[string]]::new()
                         $Hash.LogQueue.Enqueue(">>> Executing: winget list")
                         $wingetArgs = @("list", "--accept-source-agreements", "--disable-interactivity")
@@ -7170,8 +7530,21 @@ $bgJobBlock = {
                         }
                         $parsedWinget = ConvertFrom-WingetOutput $rawWinget
 
+                        $wingetPins = @{}
+                        if ($wingetPinPs -and $wingetPinAsync) {
+                            try {
+                                $wpRes = $wingetPinPs.EndInvoke($wingetPinAsync)
+                                if ($wpRes -and $wpRes.Count -gt 0 -and $wpRes[0] -is [hashtable]) {
+                                    $wingetPins = $wpRes[0]
+                                }
+                            } catch {}
+                        }
+
                         foreach ($p in $parsedWinget) {
                             if ($p.Source -ne 'chocolatey') {
+                                if ($wingetPins.ContainsKey(([string]$p.Id).ToLowerInvariant())) {
+                                    $p.IsPinnedNative = $true
+                                }
                                 $combinedResults += $p
                             }
                         }
@@ -7199,6 +7572,10 @@ $bgJobBlock = {
                                         Manager          = "Native"
                                         UninstallCommand = $uString
                                         IsSelected       = $false
+                                        IsHeldLocal      = $false
+                                        IsPinnedNative   = $false
+                                        IsHeld           = $false
+                                        HoldStatus       = ""
                                     })
                                 }
                             }
@@ -7222,6 +7599,10 @@ $bgJobBlock = {
                                 Manager          = "NativeAppx"
                                 UninstallCommand = $null
                                 IsSelected       = $false
+                                IsHeldLocal      = $false
+                                IsPinnedNative   = $false
+                                IsHeld           = $false
+                                HoldStatus       = ""
                             }
                         }
                     }
@@ -7231,18 +7612,34 @@ $bgJobBlock = {
                         $parsedChoco = @($chocoListPs.EndInvoke($chocoListAsync))
                         $updatesRes  = $chocoOutPs.EndInvoke($chocoOutAsync)
                         $updates = if ($updatesRes -and $updatesRes.Count -gt 0) { $updatesRes[0] } else { @{} }
+
+                        $chocoPins = @{}
+                        if ($chocoPinPs -and $chocoPinAsync) {
+                            try {
+                                $cpRes = $chocoPinPs.EndInvoke($chocoPinAsync)
+                                if ($cpRes -and $cpRes.Count -gt 0 -and $cpRes[0] -is [hashtable]) {
+                                    $chocoPins = $cpRes[0]
+                                }
+                            } catch {}
+                        }
+
                         foreach ($p in $parsedChoco) {
                             if ($updates -is [hashtable] -and $updates.ContainsKey($p.Id)) {
                                 $p.HasUpdate = $true
                                 $p.Extra = $updates[$p.Id]
+                            }
+                            if ($chocoPins.ContainsKey(([string]$p.Id).ToLowerInvariant())) {
+                                $p.IsPinnedNative = $true
                             }
                         }
                         $combinedResults += $parsedChoco
                     }
                 }
                 finally {
+                    if ($wingetPinPs) { try { $wingetPinPs.Dispose() } catch {} }
                     if ($chocoListPs) { try { $chocoListPs.Dispose() } catch {} }
                     if ($chocoOutPs)  { try { $chocoOutPs.Dispose() } catch {} }
+                    if ($chocoPinPs)  { try { $chocoPinPs.Dispose() } catch {} }
                 }
 
                 $Hash.Result = $combinedResults
@@ -7357,6 +7754,53 @@ $bgJobBlock = {
                     }
                 }
                 $Hash.Result = "Success"
+            }
+            'PinSync' {
+                $syncResults = [System.Collections.Generic.List[psobject]]::new()
+                $hasWinget = [bool](Get-Command winget -ErrorAction SilentlyContinue)
+                $hasChoco  = [bool](Get-Command choco -ErrorAction SilentlyContinue)
+
+                foreach ($item in @($Id)) {
+                    if ($null -eq $item) { continue }
+                    $targetId = [string]$item.Id
+                    $mgr      = if ($item.PSObject.Properties['Manager'] -and $item.Manager) { [string]$item.Manager } else { "Winget" }
+                    $op       = if ($item.PSObject.Properties['Operation'] -and $item.Operation) { [string]$item.Operation } else { "Add" }
+                    $ok       = $false
+
+                    if ($mgr -eq 'Chocolatey') {
+                        if ($hasChoco) {
+                            $chocoSub = if ($op -eq 'Remove') { 'remove' } else { 'add' }
+                            $Hash.LogQueue.Enqueue("`r`n>>> Executing: choco pin $chocoSub --name $targetId")
+                            & choco pin $chocoSub --name $targetId 2>&1 | ForEach-Object { Write-FilteredLog $_ }
+                            $ok = ($LASTEXITCODE -eq 0)
+                        } else {
+                            $Hash.LogQueue.Enqueue("[-] Chocolatey not found; skipped native pin $op for $targetId.")
+                        }
+                    } elseif ($mgr -eq 'Winget') {
+                        if ($hasWinget) {
+                            if ($op -eq 'Remove') {
+                                $Hash.LogQueue.Enqueue("`r`n>>> Executing: winget pin remove --id $targetId --exact")
+                                & winget pin remove --id $targetId --exact --disable-interactivity 2>&1 | ForEach-Object { Write-FilteredLog $_ }
+                            } else {
+                                $Hash.LogQueue.Enqueue("`r`n>>> Executing: winget pin add --id $targetId --exact")
+                                & winget pin add --id $targetId --exact --accept-source-agreements --disable-interactivity 2>&1 | ForEach-Object { Write-FilteredLog $_ }
+                            }
+                            $ok = ($LASTEXITCODE -eq 0)
+                        } else {
+                            $Hash.LogQueue.Enqueue("[-] Winget not found; skipped native pin $op for $targetId.")
+                        }
+                    } else {
+                        $Hash.LogQueue.Enqueue("[i] Native pin sync is not supported for $mgr package '$targetId' (local hold applied).")
+                    }
+
+                    $syncResults.Add([PSCustomObject]@{
+                        Id        = $targetId
+                        Manager   = $mgr
+                        Operation = $op
+                        Success   = $ok
+                    })
+                }
+                $Hash.Result = @($syncResults)
             }
             'ShowDetails' {
                 if ($Manager -in @('Native', 'NativeAppx')) {
@@ -8571,13 +9015,16 @@ $timer.Add_Tick({
                 }
                 'Installed' {
                     if ($res -ne $null -and $res.Count -gt 0) {
-                        $script:AllInstalledApps = @($res | Sort-Object -Property @{Expression="HasUpdate"; Descending=$true}, Name)
-                        $split = Split-InstalledApps -Apps $script:AllInstalledApps
-                        $InstalledGrid.ItemsSource = $split.DesktopApps
-                        $WindowsAppsGrid.ItemsSource = $split.WindowsApps
+                        $script:HeldAppsConfig = Get-HeldAppsConfig
+                        $annotated = Apply-HeldStateToApps -Apps $res -HeldConfig $script:HeldAppsConfig
+                        $script:AllInstalledApps = @($annotated | Sort-Object -Property @{Expression={ $_.HasUpdate -and -not $_.IsHeld }; Descending=$true}, @{Expression="HasUpdate"; Descending=$true}, @{Expression="IsHeld"; Descending=$true}, Name)
+                        Update-InstalledGridsView
 
-                        $updateCount = @($res | Where-Object { $_.HasUpdate -eq $true }).Count
-                        $StatusText.Text = "Loaded $($split.DesktopApps.Count) Desktop Apps and $($split.WindowsApps.Count) Windows Apps. Found $updateCount available updates."
+                        $splitAll = Split-InstalledApps -Apps $script:AllInstalledApps
+                        $updateCount = @($script:AllInstalledApps | Where-Object { $_.HasUpdate -eq $true }).Count
+                        $heldCount   = @($script:AllInstalledApps | Where-Object { $_.IsHeld -eq $true }).Count
+                        $heldSuffix  = if ($heldCount -gt 0) { " ($heldCount held)" } else { "" }
+                        $StatusText.Text = "Loaded $($splitAll.DesktopApps.Count) Desktop Apps and $($splitAll.WindowsApps.Count) Windows Apps. Found $updateCount available updates$heldSuffix."
                     } else {
                         $InstalledGrid.ItemsSource = $null
                         $WindowsAppsGrid.ItemsSource = $null
@@ -8689,6 +9136,36 @@ $timer.Add_Tick({
                 'Update' {
                     $StatusText.Text = "Update finished."
                     Start-WingetJob -Action "Installed" -Query "" -Id "" -StatusMsg "Refreshing installed packages..."
+                }
+                'PinSync' {
+                    $okCount = 0
+                    $failCount = 0
+                    if ($res -ne $null -and $script:AllInstalledApps -ne $null) {
+                        $appByKey = @{}
+                        foreach ($a in $script:AllInstalledApps) {
+                            $k = Get-HeldAppKey -Id ([string]$a.Id) -Manager ([string]$a.Manager)
+                            $appByKey[$k] = $a
+                        }
+                        foreach ($r in @($res)) {
+                            if ($null -eq $r) { continue }
+                            if ($r.Success) {
+                                $okCount++
+                                $k = Get-HeldAppKey -Id ([string]$r.Id) -Manager ([string]$r.Manager)
+                                if ($appByKey.ContainsKey($k)) {
+                                    $appByKey[$k].IsPinnedNative = ($r.Operation -eq 'Add')
+                                }
+                            } else {
+                                $failCount++
+                            }
+                        }
+                        Apply-HeldStateToApps -Apps $script:AllInstalledApps -HeldConfig $script:HeldAppsConfig | Out-Null
+                        Update-InstalledGridsView
+                    }
+                    if ($failCount -gt 0) {
+                        $StatusText.Text = "Native pin sync finished ($okCount succeeded, $failCount skipped/failed; see logs)."
+                    } else {
+                        $StatusText.Text = "Native pin sync finished ($okCount package(s) updated)."
+                    }
                 }
                 'ShowDetails' {
                     $StatusText.Text = "App details loaded."
@@ -9069,23 +9546,128 @@ function Get-SelectedInstalledApps {
     return @($highlighted)
 }
 
-$SearchInstalledBox.Add_TextChanged({
-    $filter = $SearchInstalledBox.Text
-    if ($script:AllInstalledApps -ne $null) {
-        $filtered = if ([string]::IsNullOrWhiteSpace($filter)) {
-            $script:AllInstalledApps
-        } else {
-            $script:AllInstalledApps | Where-Object { $_.Name -like "*$filter*" -or $_.Id -like "*$filter*" }
-        }
-
-        $split = Split-InstalledApps -Apps $filtered
-        $InstalledGrid.ItemsSource = $split.DesktopApps
-        $WindowsAppsGrid.ItemsSource = $split.WindowsApps
+function Update-InstalledGridsView {
+    if ($null -eq $script:AllInstalledApps) { return }
+    $filterText = if ($SearchInstalledBox) { $SearchInstalledBox.Text } else { "" }
+    $filterMode = "All"
+    if ($InstalledFilterCombo -and $InstalledFilterCombo.SelectedItem -and $InstalledFilterCombo.SelectedItem.Tag) {
+        $filterMode = [string]$InstalledFilterCombo.SelectedItem.Tag
     }
+    $filtered = Get-FilteredInstalledApps -Apps $script:AllInstalledApps -SearchText $filterText -FilterMode $filterMode
+    $split = Split-InstalledApps -Apps $filtered
+    $InstalledGrid.ItemsSource = $split.DesktopApps
+    $WindowsAppsGrid.ItemsSource = $split.WindowsApps
+    $InstalledGrid.Items.Refresh()
+    $WindowsAppsGrid.Items.Refresh()
+}
+
+function Invoke-ToggleHoldApps {
+    param([object[]]$Targets)
+    $validTargets = @($Targets | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Id) })
+    if ($validTargets.Count -eq 0) {
+        [System.Windows.MessageBox]::Show("Please select at least one installed package to hold or unhold.")
+        return
+    }
+
+    if ($null -eq $script:HeldAppsConfig) { $script:HeldAppsConfig = Get-HeldAppsConfig }
+    $allCurrentlyHeld = $true
+    foreach ($t in $validTargets) {
+        if (-not ($t.PSObject.Properties['IsHeld'] -and [bool]$t.IsHeld)) {
+            $allCurrentlyHeld = $false
+            break
+        }
+    }
+
+    $syncNative = ($SyncNativePinCheck -and $SyncNativePinCheck.IsChecked -eq $true)
+    $existingByKey = [ordered]@{}
+    foreach ($entry in @($script:HeldAppsConfig.HeldApps)) {
+        if ($null -eq $entry -or [string]::IsNullOrWhiteSpace([string]$entry.Id)) { continue }
+        $existingByKey[(Get-HeldAppKey -Id $entry.Id -Manager $entry.Manager)] = $entry
+    }
+
+    $pinOps = [System.Collections.Generic.List[psobject]]::new()
+    $changedCount = 0
+
+    if ($allCurrentlyHeld) {
+        # Unhold all selected targets
+        foreach ($t in $validTargets) {
+            $mgr = if ($t.PSObject.Properties['Manager'] -and $t.Manager) { [string]$t.Manager } else { "Winget" }
+            $key = Get-HeldAppKey -Id ([string]$t.Id) -Manager $mgr
+            if ($existingByKey.Contains($key)) {
+                $existingByKey.Remove($key)
+            }
+            $wasPinnedNative = ($t.PSObject.Properties['IsPinnedNative'] -and [bool]$t.IsPinnedNative)
+            if (($wasPinnedNative -or $syncNative) -and $mgr -in @('Winget', 'Chocolatey')) {
+                $pinOps.Add([PSCustomObject]@{ Id = [string]$t.Id; Manager = $mgr; Name = [string]$t.Name; Operation = 'Remove' })
+            }
+            $changedCount++
+        }
+        $actionVerb = "Unheld"
+    } else {
+        # Hold all non-held (or locally unheld) targets
+        foreach ($t in $validTargets) {
+            $mgr = if ($t.PSObject.Properties['Manager'] -and $t.Manager) { [string]$t.Manager } else { "Winget" }
+            $key = Get-HeldAppKey -Id ([string]$t.Id) -Manager $mgr
+            if (-not $existingByKey.Contains($key)) {
+                $existingByKey[$key] = [PSCustomObject]@{
+                    Id      = [string]$t.Id
+                    Manager = $mgr
+                    Name    = [string]$t.Name
+                    HeldAt  = [DateTime]::UtcNow.ToString("o")
+                }
+            }
+            $alreadyPinnedNative = ($t.PSObject.Properties['IsPinnedNative'] -and [bool]$t.IsPinnedNative)
+            if ($syncNative -and -not $alreadyPinnedNative -and $mgr -in @('Winget', 'Chocolatey')) {
+                $pinOps.Add([PSCustomObject]@{ Id = [string]$t.Id; Manager = $mgr; Name = [string]$t.Name; Operation = 'Add' })
+            }
+            $changedCount++
+        }
+        $actionVerb = "Held"
+    }
+
+    $script:HeldAppsConfig.HeldApps = @($existingByKey.Values)
+    $script:HeldAppsConfig.SyncNativePin = $syncNative
+    try {
+        Save-HeldAppsConfig -Config $script:HeldAppsConfig | Out-Null
+    } catch {
+        [System.Windows.MessageBox]::Show("Failed to save held apps list: $($_.Exception.Message)", "Save Error", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error)
+        return
+    }
+
+    if ($null -ne $script:AllInstalledApps) {
+        Apply-HeldStateToApps -Apps $script:AllInstalledApps -HeldConfig $script:HeldAppsConfig | Out-Null
+        Update-InstalledGridsView
+    }
+
+    $StatusText.Text = "$actionVerb $changedCount package(s)."
+
+    if ($pinOps.Count -gt 0) {
+        $pinVerb = if ($allCurrentlyHeld) { "Removing native pin(s)" } else { "Adding native pin(s)" }
+        Start-WingetJob -Action "PinSync" -Query "" -Id @($pinOps) -StatusMsg "$pinVerb for $($pinOps.Count) package(s)..."
+    }
+}
+
+$SearchInstalledBox.Add_TextChanged({
+    Update-InstalledGridsView
+})
+
+$InstalledFilterCombo.Add_SelectionChanged({
+    Update-InstalledGridsView
+})
+
+$SyncNativePinCheck.Add_Click({
+    if ($null -eq $script:HeldAppsConfig) { $script:HeldAppsConfig = Get-HeldAppsConfig }
+    $script:HeldAppsConfig.SyncNativePin = ($SyncNativePinCheck.IsChecked -eq $true)
+    try { Save-HeldAppsConfig -Config $script:HeldAppsConfig | Out-Null } catch {}
+})
+
+$HoldToggleBtn.Add_Click({
+    $finalSelection = @(Get-SelectedInstalledApps)
+    Invoke-ToggleHoldApps -Targets $finalSelection
 })
 
 $UninstallBtn.Add_Click({
-    $finalSelection = Get-SelectedInstalledApps
+    $finalSelection = @(Get-SelectedInstalledApps)
 
     if ($finalSelection.Count -gt 0) {
         $targets = @($finalSelection | Select-Object -Unique Id, Manager, Name, UninstallCommand)
@@ -9110,16 +9692,25 @@ $UninstallBtn.Add_Click({
 })
 
 $UpdateBtn.Add_Click({
-    $finalSelection = Get-SelectedInstalledApps
+    $finalSelection = @(Get-SelectedInstalledApps)
 
     if ($finalSelection.Count -gt 0) {
-        $targets = @($finalSelection | Select-Object -Unique Id, Manager, Name)
+        $resolved = Resolve-UpdateTargets -Candidates $finalSelection
+        if ($resolved.Updatable.Count -eq 0) {
+            [System.Windows.MessageBox]::Show("All $($resolved.SkippedHeld.Count) selected package(s) are currently on hold.`n`nUnhold them first if you want to update them.", "Updates Held", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning)
+            return
+        }
+
+        $targets = @($resolved.Updatable | Select-Object Id, Manager, Name)
         if ($targets.Count -eq 1) {
             $msg = "Updating $($targets[0].Name)..."
             $promptMsg = "Are you sure you want to update $($targets[0].Name)?"
         } else {
             $msg = "Updating $($targets.Count) packages... Please wait."
             $promptMsg = "Are you sure you want to update $($targets.Count) packages?"
+        }
+        if ($resolved.SkippedHeld.Count -gt 0) {
+            $promptMsg += "`n`nNote: $($resolved.SkippedHeld.Count) held app(s) in your selection will be skipped."
         }
 
         $msgResult = [System.Windows.MessageBox]::Show($promptMsg, "Confirm Update", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
@@ -9138,25 +9729,45 @@ $UpdateAllBtn.Add_Click({
         [System.Windows.MessageBox]::Show("Please load the installed packages first.")
         return
     }
-    # Filter the overall items source for packages that have an available update
-    $targets = @($script:AllInstalledApps | Where-Object { $_.HasUpdate -eq $true } | Select-Object Id, Manager, Name)
-    
+    # Filter the overall items source for packages that have an available update and are not held
+    $resolved = Resolve-UpdateTargets -Candidates $script:AllInstalledApps -RequireHasUpdate
+    $targets = @($resolved.Updatable | Select-Object Id, Manager, Name)
+
     if ($targets.Count -gt 0) {
         $msg = if ($targets.Count -eq 1) { "Updating 1 package..." } else { "Updating all $($targets.Count) available updates... Please wait." }
         $promptMsg = if ($targets.Count -eq 1) { "Are you sure you want to update 1 package?" } else { "Are you sure you want to update all $($targets.Count) available packages?" }
-        
+        if ($resolved.SkippedHeld.Count -gt 0) {
+            $promptMsg += "`n`n($($resolved.SkippedHeld.Count) held app(s) will be skipped.)"
+        }
+
         $msgResult = [System.Windows.MessageBox]::Show($promptMsg, "Confirm Update All", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
-        
+
         if ($msgResult -eq 'Yes') {
             $createRestore = $CreateRestorePointUpdateCheck.IsChecked -eq $true
             Start-WingetJob -Action "Update" -Query "" -Id $targets -StatusMsg $msg -CreateRestore $createRestore
         }
+    } elseif ($resolved.SkippedHeld.Count -gt 0) {
+        [System.Windows.MessageBox]::Show("No updatable packages found. $($resolved.SkippedHeld.Count) available update(s) are currently on hold.", "Updates Held", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information)
     } else {
         [System.Windows.MessageBox]::Show("No available updates found.")
     }
 })
 
 # --- Context Menu Event Handlers ---
+$holdContextAction = {
+    param($GridControl)
+    $items = @()
+    if ($GridControl.SelectedItems -and $GridControl.SelectedItems.Count -gt 0) {
+        $items = @($GridControl.SelectedItems)
+    } elseif ($null -ne $GridControl.SelectedItem) {
+        $items = @($GridControl.SelectedItem)
+    }
+    if ($items.Count -gt 0) {
+        Invoke-ToggleHoldApps -Targets $items
+    }
+}
+$InstalledMenuHoldToggle.Add_Click({ &$holdContextAction $InstalledGrid })
+$WindowsAppsMenuHoldToggle.Add_Click({ &$holdContextAction $WindowsAppsGrid })
 $showDetailsAction = {
     param($GridControl)
     $sel = $GridControl.SelectedItem

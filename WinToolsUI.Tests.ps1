@@ -57,7 +57,8 @@ Assert-Test "WPF XAML parses cleanly and contains all Optimize tab controls" {
         'BtnOptWinhanceRec','BtnOptResetCat','BtnPrivacyMinimal','BtnPrivacyStandard','BtnPrivacyMaximal',
         'OptimizeAdminWarning','OptimizeSidebarPanel','OptimizeCatTitle','OptimizeCatDesc','OptimizeCatCount',
         'OptimizeSettingsScroll','OptimizeSettingsPanel','OptimizePendingLabel',
-        'CreateRestorePointOptimizeCheck','DiscardOptimizeBtn','RefreshOptimizeBtn','ApplyOptimizeBtn'
+        'CreateRestorePointOptimizeCheck','DiscardOptimizeBtn','RefreshOptimizeBtn','ApplyOptimizeBtn',
+        'InstalledFilterCombo','SyncNativePinCheck','HoldToggleBtn','InstalledMenuHoldToggle','WindowsAppsMenuHoldToggle'
     )
     foreach ($n in $requiredNames) {
         if ($null -eq $win.FindName($n)) { throw "Missing XAML control: $n" }
@@ -185,6 +186,121 @@ Assert-Test "Direct .NET Registry scan of Privacy category (111 settings) comple
 Assert-Test "Optimize scanning never imports heavy ScheduledTasks or CimCmdlets modules" {
     $loaded = @(Get-Module | Select-Object -ExpandProperty Name)
     return (-not ($loaded -contains 'ScheduledTasks') -and -not ($loaded -contains 'CimCmdlets'))
+}
+
+# 12. App Update Hold Feature Tests
+Assert-Test "Get-HeldAppsConfig & Save-HeldAppsConfig round-trip and handle missing/corrupt files" {
+    $tmpDir = Join-Path $env:TEMP ("wintoolsui_hold_test_" + [Guid]::NewGuid().ToString('N'))
+    $tmpPath = Join-Path $tmpDir 'held-apps.json'
+    try {
+        $missing = Get-HeldAppsConfig -Path $tmpPath
+        if ($missing.SyncNativePin -ne $false -or $missing.HeldApps.Count -ne 0) { return $false }
+
+        $cfgToSave = [PSCustomObject]@{
+            Version       = 1
+            SyncNativePin = $true
+            HeldApps      = @(
+                [PSCustomObject]@{ Id = 'Mozilla.Firefox'; Manager = 'Winget'; Name = 'Mozilla Firefox'; HeldAt = '2026-12-04T00:00:00Z' }
+            )
+        }
+        Save-HeldAppsConfig -Config $cfgToSave -Path $tmpPath | Out-Null
+        $loaded = Get-HeldAppsConfig -Path $tmpPath
+        $okRoundTrip = ($loaded.SyncNativePin -eq $true -and $loaded.HeldApps.Count -eq 1 -and $loaded.HeldApps[0].Id -eq 'Mozilla.Firefox' -and $loaded.HeldApps[0].Manager -eq 'Winget')
+
+        [System.IO.File]::WriteAllText($tmpPath, '{not-valid-json', [System.Text.UTF8Encoding]::new($false))
+        $corrupt = Get-HeldAppsConfig -Path $tmpPath
+        $okCorrupt = ($corrupt.SyncNativePin -eq $false -and $corrupt.HeldApps.Count -eq 0)
+
+        return ($okRoundTrip -and $okCorrupt)
+    } finally {
+        if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Assert-Test "ConvertFrom-WingetPinOutput parses pinned packages and handles empty output" {
+    $emptyPins = ConvertFrom-WingetPinOutput @("There are no pins configured.")
+    if ($emptyPins.Count -ne 0) { return $false }
+
+    $raw = @(
+        "Name            Id               Version  Source Pin type"
+        "---------------------------------------------------------"
+        "Mozilla Firefox Mozilla.Firefox  125.0    winget Pinning"
+        "7-Zip           7zip.7zip        24.05    winget Blocking"
+    )
+    $pins = ConvertFrom-WingetPinOutput $raw
+    return ($pins.Count -eq 2 -and $pins['mozilla.firefox'] -eq 'Pinning' -and $pins['7zip.7zip'] -eq 'Blocking')
+}
+
+Assert-Test "ConvertFrom-ChocoPinOutput parses choco pin list -r lines" {
+    $raw = @(
+        "git|2.45.0"
+        "nodejs|20.12.2"
+        ""
+        "NotAPinLine"
+    )
+    $pins = ConvertFrom-ChocoPinOutput $raw
+    return ($pins.Count -eq 2 -and $pins['git'] -eq '2.45.0' -and $pins['nodejs'] -eq '20.12.2')
+}
+
+Assert-Test "Apply-HeldStateToApps sets Held, Pinned (Native), and Held + Pinned statuses accurately" {
+    $apps = @(
+        [PSCustomObject]@{ Name = 'Firefox'; Id = 'Mozilla.Firefox'; Manager = 'Winget'; HasUpdate = $true; IsPinnedNative = $false }
+        [PSCustomObject]@{ Name = '7-Zip';   Id = '7zip.7zip';       Manager = 'Winget'; HasUpdate = $true; IsPinnedNative = $false }
+        [PSCustomObject]@{ Name = 'Git';     Id = 'git';             Manager = 'Chocolatey'; HasUpdate = $true; IsPinnedNative = $false }
+        [PSCustomObject]@{ Name = 'VLC';     Id = 'VideoLAN.VLC';    Manager = 'Winget'; HasUpdate = $false; IsPinnedNative = $false }
+    )
+    $cfg = [PSCustomObject]@{
+        Version       = 1
+        SyncNativePin = $false
+        HeldApps      = @(
+            [PSCustomObject]@{ Id = 'Mozilla.Firefox'; Manager = 'Winget'; Name = 'Firefox'; HeldAt = '' }
+            [PSCustomObject]@{ Id = 'git'; Manager = 'Chocolatey'; Name = 'Git'; HeldAt = '' }
+        )
+    }
+    $wPins = @{ '7zip.7zip' = 'Pinning' }
+    $cPins = @{ 'git' = '2.45.0' }
+
+    Apply-HeldStateToApps -Apps $apps -HeldConfig $cfg -NativeWingetPins $wPins -NativeChocoPins $cPins | Out-Null
+    return (
+        $apps[0].IsHeld -eq $true  -and $apps[0].HoldStatus -eq 'Held' -and
+        $apps[1].IsHeld -eq $true  -and $apps[1].HoldStatus -eq 'Pinned (Native)' -and
+        $apps[2].IsHeld -eq $true  -and $apps[2].HoldStatus -eq 'Held + Pinned' -and
+        $apps[3].IsHeld -eq $false -and $apps[3].HoldStatus -eq ''
+    )
+}
+
+Assert-Test "Resolve-UpdateTargets skips held and natively pinned apps for Update Selected and Update All" {
+    $apps = @(
+        [PSCustomObject]@{ Name = 'Firefox'; Id = 'Mozilla.Firefox'; Manager = 'Winget'; HasUpdate = $true;  IsHeld = $true }
+        [PSCustomObject]@{ Name = 'Chrome';  Id = 'Google.Chrome';   Manager = 'Winget'; HasUpdate = $true;  IsHeld = $false }
+        [PSCustomObject]@{ Name = 'VLC';     Id = 'VideoLAN.VLC';    Manager = 'Winget'; HasUpdate = $false; IsHeld = $false }
+    )
+    $resAll = Resolve-UpdateTargets -Candidates $apps -RequireHasUpdate
+    $resSel = Resolve-UpdateTargets -Candidates @($apps[0], $apps[1])
+    $resOnlyHeld = Resolve-UpdateTargets -Candidates @($apps[0])
+
+    return (
+        $resAll.Updatable.Count -eq 1 -and $resAll.Updatable[0].Id -eq 'Google.Chrome' -and $resAll.SkippedHeld.Count -eq 1 -and
+        $resSel.Updatable.Count -eq 1 -and $resSel.SkippedHeld.Count -eq 1 -and
+        $resOnlyHeld.Updatable.Count -eq 0 -and $resOnlyHeld.SkippedHeld.Count -eq 1
+    )
+}
+
+Assert-Test "Get-FilteredInstalledApps filters by All, Updates, Held and search text" {
+    $apps = @(
+        [PSCustomObject]@{ Name = 'Mozilla Firefox'; Id = 'Mozilla.Firefox'; HasUpdate = $true;  IsHeld = $true }
+        [PSCustomObject]@{ Name = 'Google Chrome';   Id = 'Google.Chrome';   HasUpdate = $true;  IsHeld = $false }
+        [PSCustomObject]@{ Name = 'VLC Player';      Id = 'VideoLAN.VLC';    HasUpdate = $false; IsHeld = $false }
+    )
+    $all = Get-FilteredInstalledApps -Apps $apps -FilterMode 'All'
+    $upd = Get-FilteredInstalledApps -Apps $apps -FilterMode 'Updates'
+    $hld = Get-FilteredInstalledApps -Apps $apps -FilterMode 'Held'
+    $src = Get-FilteredInstalledApps -Apps $apps -FilterMode 'Updates' -SearchText 'chrome'
+    return ($all.Count -eq 3 -and $upd.Count -eq 2 -and $hld.Count -eq 1 -and $src.Count -eq 1 -and $src[0].Id -eq 'Google.Chrome')
+}
+
+Assert-Test "PinSync runs in 'PackageManager' conflict group" {
+    (Get-JobConflictGroup -Action 'PinSync') -eq 'PackageManager'
 }
 
 Write-Host "`n=== Results: $passed passed, $failed failed ===" -ForegroundColor $(if ($failed -eq 0) { 'Green' } else { 'Red' })
