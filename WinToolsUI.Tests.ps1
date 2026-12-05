@@ -58,7 +58,10 @@ Assert-Test "WPF XAML parses cleanly and contains all Optimize tab controls" {
         'OptimizeAdminWarning','OptimizeSidebarPanel','OptimizeCatTitle','OptimizeCatDesc','OptimizeCatCount',
         'OptimizeSettingsScroll','OptimizeSettingsPanel','OptimizePendingLabel',
         'CreateRestorePointOptimizeCheck','DiscardOptimizeBtn','RefreshOptimizeBtn','ApplyOptimizeBtn',
-        'InstalledFilterCombo','SyncNativePinCheck','HoldToggleBtn','InstalledMenuHoldToggle','WindowsAppsMenuHoldToggle'
+        'InstalledFilterCombo','SyncNativePinCheck','HoldToggleBtn','InstalledMenuHoldToggle','WindowsAppsMenuHoldToggle',
+        'UtilWslRefreshBtn','WslStatusBadge','WslFeatureStatusText','WslInstalledSummaryText',
+        'UtilWslSetupBtn','UtilWslUpdateBtn','UtilWslShutdownBtn','UtilWslConfigBtn','UtilWslDisableBtn',
+        'UtilWslDistroCombo','UtilWslInstallDistroBtn','UtilWslInstalledCombo','UtilWslUnregisterBtn'
     )
     foreach ($n in $requiredNames) {
         if ($null -eq $win.FindName($n)) { throw "Missing XAML control: $n" }
@@ -301,6 +304,211 @@ Assert-Test "Get-FilteredInstalledApps filters by All, Updates, Held and search 
 
 Assert-Test "PinSync runs in 'PackageManager' conflict group" {
     (Get-JobConflictGroup -Action 'PinSync') -eq 'PackageManager'
+}
+
+# 13. WSL2 Utilities Parser & Helper Tests
+Assert-Test "Format-WslText strips UTF-16LE null bytes, BOM, and ANSI escapes" {
+    $esc = [char]0x1B
+    $nullPadded = ([char]0xFEFF) + "U`0b`0u`0n`0t`0u`0`r`0`n`0" + "$esc[32mReady$esc[0m"
+    $lines = Format-WslText -RawInput $nullPadded
+    return ($lines.Count -eq 2 -and $lines[0] -eq 'Ubuntu' -and $lines[1] -eq 'Ready')
+}
+
+Assert-Test "Get-WslCuratedDistros returns curated Linux distributions" {
+    $distros = Get-WslCuratedDistros
+    $names = @($distros | ForEach-Object { $_.Name })
+    return ($distros.Count -ge 6 -and ($names -contains 'Ubuntu') -and ($names -contains 'Debian') -and ($names -contains 'Alpine'))
+}
+
+Assert-Test "ConvertFrom-WslListVerbose parses default, state, version, and null-padded output" {
+    $raw = @(
+        "  N`0A`0M`0E`0                   S`0T`0A`0T`0E`0           V`0E`0R`0S`0I`0O`0N`0"
+        "* Ubuntu-24.04           Running         2"
+        "  Debian                 Stopped         2"
+        "  LegacyBox              Stopped         1"
+    )
+    $parsed = ConvertFrom-WslListVerbose -RawLines $raw
+    $empty  = ConvertFrom-WslListVerbose -RawLines @("Windows Subsystem for Linux has no installed distributions.")
+    return (
+        $parsed.Count -eq 3 -and
+        $parsed[0].Name -eq 'Ubuntu-24.04' -and $parsed[0].State -eq 'Running' -and $parsed[0].Version -eq 2 -and $parsed[0].IsDefault -eq $true -and
+        $parsed[1].Name -eq 'Debian' -and $parsed[1].State -eq 'Stopped' -and $parsed[1].Version -eq 2 -and $parsed[1].IsDefault -eq $false -and
+        $parsed[2].Name -eq 'LegacyBox' -and $parsed[2].Version -eq 1 -and
+        $empty.Count -eq 0
+    )
+}
+
+Assert-Test "ConvertFrom-WslListOnline parses online distribution catalog" {
+    $raw = @(
+        "The following is a list of valid distributions that can be installed."
+        "Install using 'wsl.exe --install <Distro>'."
+        ""
+        "NAME                            FRIENDLY NAME"
+        "Ubuntu                          Ubuntu"
+        "Debian                          Debian GNU/Linux"
+        "kali-linux                      Kali Linux Rolling"
+    )
+    $parsed = ConvertFrom-WslListOnline -RawLines $raw
+    return (
+        $parsed.Count -eq 3 -and
+        $parsed[0].Name -eq 'Ubuntu' -and $parsed[0].FriendlyName -eq 'Ubuntu' -and
+        $parsed[1].Name -eq 'Debian' -and $parsed[1].FriendlyName -eq 'Debian GNU/Linux' -and
+        $parsed[2].Name -eq 'kali-linux' -and $parsed[2].FriendlyName -eq 'Kali Linux Rolling'
+    )
+}
+
+Assert-Test "ConvertFrom-WslStatusOutput extracts DefaultVersion, DefaultDistribution, and KernelVersion" {
+    $raw = @(
+        "Default Distribution: Ubuntu-24.04"
+        "Default Version: 2"
+        "Kernel version: 5.15.153.1-2"
+    )
+    $st = ConvertFrom-WslStatusOutput -RawLines $raw
+    return ($st.DefaultVersion -eq 2 -and $st.DefaultDistribution -eq 'Ubuntu-24.04' -and $st.KernelVersion -eq '5.15.153.1-2')
+}
+
+Assert-Test "ConvertFrom-DismFeatureState and Test-DismRebootRequired parse DISM states and exit codes" {
+    $enabledRaw = @(
+        "Feature Information:"
+        "Feature Name : VirtualMachinePlatform"
+        "State : Enabled"
+    )
+    $pendingRaw = @("State : Enable Pending")
+    return (
+        (ConvertFrom-DismFeatureState $enabledRaw) -eq 'Enabled' -and
+        (ConvertFrom-DismFeatureState $pendingRaw) -eq 'Enable Pending' -and
+        (ConvertFrom-DismFeatureState @("No state line")) -eq 'Unknown' -and
+        (Test-DismRebootRequired 3010) -eq $true -and
+        (Test-DismRebootRequired 1641) -eq $true -and
+        (Test-DismRebootRequired 0) -eq $false
+    )
+}
+
+Assert-Test "WSL2 job conflict groups isolate read-only status from mutating actions" {
+    (Get-JobConflictGroup -Action 'UtilWslStatus') -eq 'None' -and
+    (Get-JobConflictGroup -Action 'UtilWslSetup') -eq 'SystemMaintenance' -and
+    (Get-JobConflictGroup -Action 'UtilWslInstallDistro') -eq 'SystemMaintenance' -and
+    (Get-JobConflictGroup -Action 'UtilWslUnregisterDistro') -eq 'SystemMaintenance' -and
+    (Get-JobConflictGroup -Action 'UtilWslDisable') -eq 'SystemMaintenance'
+}
+
+Assert-Test "ConvertFrom-CbsPackageState & ConvertFrom-WmiFeatureInstallState map states accurately" {
+    (ConvertFrom-CbsPackageState @(64, 112)) -eq 'Enabled' -and
+    (ConvertFrom-CbsPackageState @(64, 80))  -eq 'Enable Pending' -and
+    (ConvertFrom-CbsPackageState @(96, 112)) -eq 'Disable Pending' -and
+    (ConvertFrom-CbsPackageState @(64, 0))   -eq 'Disabled' -and
+    (ConvertFrom-WmiFeatureInstallState 1)   -eq 'Enabled' -and
+    (ConvertFrom-WmiFeatureInstallState 2)   -eq 'Disabled'
+}
+
+Assert-Test "Get-WslFeatureStatesFast completes in <1500 ms without calling DISM" {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $st = Get-WslFeatureStatesFast -IsAdmin $false
+    $sw.Stop()
+    Write-Host "  (WSL feature status scan: $($sw.ElapsedMilliseconds) ms; WSL=$($st.WslFeatureState), VMP=$($st.VmpFeatureState))" -ForegroundColor DarkGray
+    return ($sw.ElapsedMilliseconds -lt 1500 -and $st.WslFeatureState -ne 'Unknown' -and $st.VmpFeatureState -ne 'Unknown')
+}
+
+# 14. .wslconfig Configurator Tests
+Assert-Test ".wslconfig dialog XAML loads cleanly and contains all required controls" {
+    [xml]$dlgXml = Get-WslConfigDialogXaml
+    $dlgReader = New-Object System.Xml.XmlNodeReader $dlgXml
+    $dlg = [Windows.Markup.XamlReader]::Load($dlgReader)
+    $names = @(
+        'WslCfgPathText','WslCfgHostText',
+        'WslCfgPresetLightBtn','WslCfgPresetBalancedBtn','WslCfgPresetHeavyBtn','WslCfgPresetDefaultsBtn',
+        'WslCfgMemoryBox','WslCfgProcessorsBox','WslCfgSwapBox',
+        'WslCfgLocalhostCombo','WslCfgNestedVirtCombo','WslCfgGuiAppsCombo',
+        'WslCfgNetModeCombo','WslCfgDnsTunnelCombo','WslCfgFirewallCombo','WslCfgAutoProxyCombo',
+        'WslCfgReclaimCombo','WslCfgSparseVhdCombo','WslCfgHostLoopbackCombo',
+        'WslCfgPreviewBox','WslCfgValidationText',
+        'WslCfgCancelBtn','WslCfgSaveBtn','WslCfgSaveRestartBtn'
+    )
+    foreach ($n in $names) {
+        if ($null -eq $dlg.FindName($n)) { throw "Missing .wslconfig dialog control: $n" }
+    }
+    return $true
+}
+
+Assert-Test "Get-WslHostHardwareInfo detects RAM and CPUs without importing CimCmdlets" {
+    $hw = Get-WslHostHardwareInfo
+    $loaded = @(Get-Module | Select-Object -ExpandProperty Name)
+    return ($hw.TotalRamGB -ge 1 -and $hw.LogicalCpus -ge 1 -and -not ($loaded -contains 'CimCmdlets'))
+}
+
+Assert-Test "Get-WslConfigPreset computes Light, Balanced, Heavy, and Defaults while preserving custom keys" {
+    $base = New-EmptyWslConfig
+    $base.ExtraWsl2['kernel'] = 'C:\\custom\\bzImage'
+    $light = Get-WslConfigPreset -Preset 'Light' -TotalRamGB 32 -LogicalCpus 16 -BaseConfig $base
+    $bal   = Get-WslConfigPreset -Preset 'Balanced' -TotalRamGB 32 -LogicalCpus 16 -BaseConfig $base
+    $heavy = Get-WslConfigPreset -Preset 'Heavy' -TotalRamGB 32 -LogicalCpus 16 -BaseConfig $base
+    $def   = Get-WslConfigPreset -Preset 'Defaults' -TotalRamGB 32 -LogicalCpus 16 -BaseConfig $base
+    return (
+        $light.Memory -eq '8GB' -and $light.Processors -eq '4' -and $light.AutoMemoryReclaim -eq 'gradual' -and
+        $bal.Memory -eq '16GB' -and $bal.Processors -eq '8' -and $bal.Swap -eq '4GB' -and
+        $heavy.Memory -eq '24GB' -and $heavy.Processors -eq '12' -and $heavy.AutoMemoryReclaim -eq 'disabled' -and
+        $def.Memory -eq '' -and $def.Processors -eq '' -and
+        $bal.ExtraWsl2['kernel'] -eq 'C:\\custom\\bzImage' -and $def.ExtraWsl2['kernel'] -eq 'C:\\custom\\bzImage'
+    )
+}
+
+Assert-Test "Test-WslConfigValues validates memory, processors, and swap formats" {
+    $okCfg = New-EmptyWslConfig
+    $okCfg.Memory = '8GB'; $okCfg.Processors = '4'; $okCfg.Swap = '0'
+    $r1 = Test-WslConfigValues -Config $okCfg
+
+    $badCfg = New-EmptyWslConfig
+    $badCfg.Memory = '8gigs'; $badCfg.Processors = '0'; $badCfg.Swap = '-1GB'
+    $r2 = Test-WslConfigValues -Config $badCfg
+
+    return ($r1.IsValid -eq $true -and $r2.IsValid -eq $false -and $r2.Errors.Count -eq 3)
+}
+
+Assert-Test "Read/Save-WslConfigFile round-trips, preserves unknown keys/sections, writes UTF-8 no-BOM, and creates .bak" {
+    $tmpDir = Join-Path $env:TEMP ("wintoolsui_wslcfg_test_" + [Guid]::NewGuid().ToString('N'))
+    $tmpPath = Join-Path $tmpDir '.wslconfig'
+    try {
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        $initial = @"
+[wsl2]
+memory=6GB
+processors=4
+networkingMode=mirrored
+customKernelOption=42
+
+[experimental]
+autoMemoryReclaim=gradual
+bestEffortDnsParsing=true
+
+[customSection]
+foo=bar
+"@
+        [System.IO.File]::WriteAllText($tmpPath, $initial, [System.Text.UTF8Encoding]::new($false))
+        $parsed = Read-WslConfigFile -Path $tmpPath
+        if (-not $parsed.Exists -or $parsed.Memory -ne '6GB' -or $parsed.NetworkingMode -ne 'mirrored' -or $parsed.ExtraWsl2['customKernelOption'] -ne '42') { return $false }
+
+        $parsed.Memory = '12GB'
+        $parsed.SparseVhd = 'true'
+        $saved = Save-WslConfigFile -Config $parsed -Path $tmpPath -CreateBackup
+
+        $bakExists = (Test-Path -LiteralPath "$tmpPath.bak")
+        $rawBytes = [System.IO.File]::ReadAllBytes($tmpPath)
+        $hasBom = ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF)
+
+        $reloaded = Read-WslConfigFile -Path $tmpPath
+        return (
+            $bakExists -and (-not $hasBom) -and
+            $reloaded.Memory -eq '12GB' -and
+            $reloaded.Processors -eq '4' -and
+            $reloaded.NetworkingMode -eq 'mirrored' -and
+            $reloaded.SparseVhd -eq 'true' -and
+            $reloaded.ExtraWsl2['customKernelOption'] -eq '42' -and
+            $reloaded.ExtraExperimental['bestEffortDnsParsing'] -eq 'true' -and
+            $reloaded.ExtraSections['customSection']['foo'] -eq 'bar'
+        )
+    } finally {
+        if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 Write-Host "`n=== Results: $passed passed, $failed failed ===" -ForegroundColor $(if ($failed -eq 0) { 'Green' } else { 'Red' })

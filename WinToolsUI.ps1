@@ -674,6 +674,851 @@ function Resolve-UpdateTargets {
     }
 }
 
+function Format-WslText {
+    param([Parameter(Mandatory = $false)]$RawInput)
+    if ($null -eq $RawInput) { return @() }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($item in @($RawInput)) {
+        if ($null -eq $item) { continue }
+        $s = $item.ToString()
+        # Strip UTF-16LE null bytes, BOM, and ANSI escape sequences
+        $s = $s.Replace(([char]0).ToString(), '')
+        $s = $s.TrimStart([char]0xFEFF)
+        $s = $s -replace "\x1B\[[0-9;]*[a-zA-Z]", ""
+        foreach ($part in ($s -split "`r?`n")) {
+            $clean = $part.Replace("`r", "").TrimEnd()
+            $lines.Add($clean)
+        }
+    }
+    return @($lines)
+}
+
+function Get-WslCuratedDistros {
+    return @(
+        [PSCustomObject]@{ Name = 'Ubuntu';              FriendlyName = 'Ubuntu (Default)';      Display = 'Ubuntu - Ubuntu (Default)' }
+        [PSCustomObject]@{ Name = 'Ubuntu-24.04';        FriendlyName = 'Ubuntu 24.04 LTS';      Display = 'Ubuntu-24.04 - Ubuntu 24.04 LTS' }
+        [PSCustomObject]@{ Name = 'Ubuntu-22.04';        FriendlyName = 'Ubuntu 22.04 LTS';      Display = 'Ubuntu-22.04 - Ubuntu 22.04 LTS' }
+        [PSCustomObject]@{ Name = 'Debian';              FriendlyName = 'Debian GNU/Linux';      Display = 'Debian - Debian GNU/Linux' }
+        [PSCustomObject]@{ Name = 'kali-linux';          FriendlyName = 'Kali Linux Rolling';    Display = 'kali-linux - Kali Linux Rolling' }
+        [PSCustomObject]@{ Name = 'FedoraLinux-42';      FriendlyName = 'Fedora Linux 42';       Display = 'FedoraLinux-42 - Fedora Linux 42' }
+        [PSCustomObject]@{ Name = 'openSUSE-Tumbleweed'; FriendlyName = 'openSUSE Tumbleweed';   Display = 'openSUSE-Tumbleweed - openSUSE Tumbleweed' }
+        [PSCustomObject]@{ Name = 'Alpine';              FriendlyName = 'Alpine Linux';          Display = 'Alpine - Alpine Linux' }
+    )
+}
+
+function ConvertFrom-WslListVerbose {
+    param($RawLines)
+    $distros = [System.Collections.Generic.List[psobject]]::new()
+    $lines = Format-WslText -RawInput $RawLines
+    if ($lines.Count -eq 0) { return ,@() }
+
+    $headerFound = $false
+    foreach ($line in $lines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^NAME\s+STATE\s+VERSION$') {
+            $headerFound = $true
+            continue
+        }
+        if (-not $headerFound) { continue }
+
+        $isDefault = $false
+        $work = $line
+        if ($work -match '^\s*\*\s+(.*)$') {
+            $isDefault = $true
+            $work = $matches[1]
+        } else {
+            $work = $work.TrimStart()
+        }
+
+        if ($work -match '^(?<name>.+?)\s{2,}(?<state>\S+)\s+(?<ver>\d+)\s*$') {
+            $name  = $matches['name'].Trim()
+            $state = $matches['state'].Trim()
+            $ver   = [int]$matches['ver']
+            $defTag = if ($isDefault) { ', Default' } else { '' }
+            $distros.Add([PSCustomObject]@{
+                Name      = $name
+                State     = $state
+                Version   = $ver
+                IsDefault = $isDefault
+                Display   = "$name (WSL $ver - $state$defTag)"
+            })
+        }
+    }
+    return ,@($distros)
+}
+
+function ConvertFrom-WslListOnline {
+    param($RawLines)
+    $distros = [System.Collections.Generic.List[psobject]]::new()
+    $lines = Format-WslText -RawInput $RawLines
+    if ($lines.Count -eq 0) { return ,@() }
+
+    $headerFound = $false
+    foreach ($line in $lines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^NAME\s+FRIENDLY NAME$') {
+            $headerFound = $true
+            continue
+        }
+        if (-not $headerFound) { continue }
+
+        if ($trimmed -match '^(?<name>\S+)\s+(?<friendly>.+)$') {
+            $name     = $matches['name'].Trim()
+            $friendly = $matches['friendly'].Trim()
+            if (-not [string]::IsNullOrWhiteSpace($name)) {
+                $distros.Add([PSCustomObject]@{
+                    Name         = $name
+                    FriendlyName = $friendly
+                    Display      = "$name - $friendly"
+                })
+            }
+        }
+    }
+    return ,@($distros)
+}
+
+function ConvertFrom-WslStatusOutput {
+    param($RawLines)
+    $lines = Format-WslText -RawInput $RawLines
+    $defaultVer = $null
+    $defaultDistro = $null
+    $kernelVer = $null
+
+    foreach ($line in $lines) {
+        $t = $line.Trim()
+        if ([string]::IsNullOrWhiteSpace($t)) { continue }
+        if ($t -match '(?:Default Version|Standardversion|Versi[oó]n predeterminada|Version par d[eé]faut)\s*:\s*(\d+)') {
+            $defaultVer = [int]$matches[1]
+        } elseif ($t -match '(?:Default Distribution|Standardverteilung)\s*:\s*(.+)$') {
+            $defaultDistro = $matches[1].Trim()
+        } elseif ($t -match '(?:Kernel version|Kernelversion)\s*:\s*(.+)$') {
+            $kernelVer = $matches[1].Trim()
+        }
+    }
+
+    return [PSCustomObject]@{
+        DefaultVersion      = $defaultVer
+        DefaultDistribution = $defaultDistro
+        KernelVersion       = $kernelVer
+        RawLines            = @($lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+}
+
+function ConvertFrom-DismFeatureState {
+    param($RawLines)
+    $lines = Format-WslText -RawInput $RawLines
+    foreach ($line in $lines) {
+        if ($line -match '^\s*State\s*:\s*(.+)$') {
+            return $matches[1].Trim()
+        }
+    }
+    return 'Unknown'
+}
+
+function Test-DismRebootRequired {
+    param([int]$ExitCode)
+    return ($ExitCode -eq 3010 -or $ExitCode -eq 1641)
+}
+
+function ConvertFrom-WmiFeatureInstallState {
+    param([int]$InstallState)
+    switch ($InstallState) {
+        1 { return 'Enabled' }
+        2 { return 'Disabled' }
+        3 { return 'Disabled' }
+        default { return 'Unknown' }
+    }
+}
+
+function ConvertFrom-CbsPackageState {
+    param([int[]]$States)
+    if ($null -eq $States -or $States.Count -eq 0) { return 'Unknown' }
+    # CBS CurrentState: 112=Installed, 80=InstallPending, 96=UninstallPending, 64=Staged, 0=Absent
+    if ($States -contains 80)  { return 'Enable Pending' }
+    if ($States -contains 96)  { return 'Disable Pending' }
+    if ($States -contains 112) { return 'Enabled' }
+    if (($States -contains 64) -or ($States -contains 0)) { return 'Disabled' }
+    return 'Unknown'
+}
+
+function Get-WslFeatureStatesFast {
+    param([bool]$IsAdmin = $false)
+    $wslFeat = 'Unknown'
+    $vmpFeat = 'Unknown'
+
+    # 1. Ultra-fast direct .NET CBS Registry lookup (~200ms, works for Admin & Standard User, detects Pending states)
+    try {
+        $hklm = [Microsoft.Win32.Registry]::LocalMachine
+        $pkgKey = $hklm.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages')
+        if ($pkgKey) {
+            $wslStates = [System.Collections.Generic.List[int]]::new()
+            $vmpStates = [System.Collections.Generic.List[int]]::new()
+            foreach ($name in $pkgKey.GetSubKeyNames()) {
+                $isWslPkg = ($name -like 'Microsoft-Windows-Lxss-Package~*' -or $name -like 'Microsoft-Windows-Subsystem-Linux-Package~*')
+                $isVmpPkg = ($name -like 'Microsoft-Windows-HyperV-OptionalFeature-VirtualMachinePlatform-Client-Package~*' -or $name -like 'Microsoft-Windows-HyperV-OptionalFeature-VirtualMachinePlatform-Package~*')
+                if ($isWslPkg -or $isVmpPkg) {
+                    $sub = $pkgKey.OpenSubKey($name)
+                    if ($sub) {
+                        $cs = $sub.GetValue('CurrentState')
+                        $sub.Close()
+                        if ($null -ne $cs) {
+                            if ($isWslPkg) { $wslStates.Add([int]$cs) }
+                            if ($isVmpPkg) { $vmpStates.Add([int]$cs) }
+                        }
+                    }
+                }
+            }
+            $pkgKey.Close()
+            if ($wslStates.Count -gt 0) { $wslFeat = ConvertFrom-CbsPackageState -States $wslStates.ToArray() }
+            if ($vmpStates.Count -gt 0) { $vmpFeat = ConvertFrom-CbsPackageState -States $vmpStates.ToArray() }
+        }
+    } catch {}
+
+    # 2. Fallback to Win32_OptionalFeature WMI only if CBS lookup returned Unknown and elevated
+    if (($wslFeat -eq 'Unknown' -or $vmpFeat -eq 'Unknown') -and $IsAdmin) {
+        try {
+            $searcher = New-Object System.Management.ManagementObjectSearcher("SELECT Name, InstallState FROM Win32_OptionalFeature WHERE Name='Microsoft-Windows-Subsystem-Linux' OR Name='VirtualMachinePlatform'")
+            foreach ($obj in $searcher.Get()) {
+                $n = [string]$obj['Name']
+                $st = ConvertFrom-WmiFeatureInstallState -InstallState ([int]$obj['InstallState'])
+                if ($n -eq 'Microsoft-Windows-Subsystem-Linux' -and $wslFeat -eq 'Unknown') { $wslFeat = $st }
+                elseif ($n -eq 'VirtualMachinePlatform' -and $vmpFeat -eq 'Unknown') { $vmpFeat = $st }
+            }
+            $searcher.Dispose()
+        } catch {}
+    }
+
+    return [PSCustomObject]@{
+        WslFeatureState = $wslFeat
+        VmpFeatureState = $vmpFeat
+    }
+}
+
+function Invoke-WslCommandWithTimeout {
+    param(
+        [Parameter(Mandatory = $true)][string]$Arguments,
+        [int]$TimeoutMs = 4000
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'wsl.exe'
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['WSL_UTF8'] = '1'
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        if (-not $proc.Start()) {
+            return [PSCustomObject]@{ TimedOut = $false; ExitCode = -1; Output = @() }
+        }
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $exited = $proc.WaitForExit($TimeoutMs)
+        if (-not $exited) {
+            try { $proc.Kill() } catch {}
+            return [PSCustomObject]@{ TimedOut = $true; ExitCode = -1; Output = @() }
+        }
+        $proc.WaitForExit()
+        $combined = @()
+        $stdout = if ($outTask.Wait(1000)) { $outTask.Result } else { '' }
+        $stderr = if ($errTask.Wait(1000)) { $errTask.Result } else { '' }
+        if (-not [string]::IsNullOrEmpty($stdout)) { $combined += $stdout }
+        if (-not [string]::IsNullOrEmpty($stderr)) { $combined += $stderr }
+        return [PSCustomObject]@{
+            TimedOut = $false
+            ExitCode = $proc.ExitCode
+            Output   = @(Format-WslText -RawInput $combined)
+        }
+    } catch {
+        return [PSCustomObject]@{ TimedOut = $false; ExitCode = -1; Output = @() }
+    } finally {
+        try { $proc.Dispose() } catch {}
+    }
+}
+
+function Get-WslConfigPath {
+    param([string]$OverridePath)
+    if (-not [string]::IsNullOrWhiteSpace($OverridePath)) { return $OverridePath }
+    $profileDir = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $env:USERPROFILE } else { [Environment]::GetFolderPath('UserProfile') }
+    return (Join-Path $profileDir '.wslconfig')
+}
+
+function Get-WslHostHardwareInfo {
+    $cpus = [Environment]::ProcessorCount
+    if ($cpus -lt 1) { $cpus = 2 }
+    $ramGB = 8
+    try {
+        Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+        $ci = New-Object Microsoft.VisualBasic.Devices.ComputerInfo
+        $bytes = [double]$ci.TotalPhysicalMemory
+        if ($bytes -gt 0) {
+            $ramGB = [int][math]::Max(1, [math]::Round($bytes / 1GB))
+        }
+    } catch {
+        try {
+            $s = New-Object System.Management.ManagementObjectSearcher("SELECT TotalPhysicalMemory FROM Win32_ComputerSystem")
+            foreach ($o in $s.Get()) {
+                $bytes = [double]$o['TotalPhysicalMemory']
+                if ($bytes -gt 0) { $ramGB = [int][math]::Max(1, [math]::Round($bytes / 1GB)) }
+            }
+            $s.Dispose()
+        } catch {}
+    }
+    return [PSCustomObject]@{
+        TotalRamGB  = $ramGB
+        LogicalCpus = $cpus
+    }
+}
+
+function New-EmptyWslConfig {
+    return [PSCustomObject]@{
+        Exists               = $false
+        Memory               = ''
+        Processors           = ''
+        Swap                 = ''
+        LocalhostForwarding  = ''
+        NestedVirtualization = ''
+        GuiApplications      = ''
+        NetworkingMode       = ''
+        DnsTunneling         = ''
+        Firewall             = ''
+        AutoProxy            = ''
+        AutoMemoryReclaim    = ''
+        SparseVhd            = ''
+        HostAddressLoopback  = ''
+        ExtraWsl2            = [ordered]@{}
+        ExtraExperimental    = [ordered]@{}
+        ExtraSections        = [ordered]@{}
+    }
+}
+
+function Get-WslConfigPreset {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('Light', 'Balanced', 'Heavy', 'Defaults')][string]$Preset,
+        [int]$TotalRamGB = 16,
+        [int]$LogicalCpus = 8,
+        $BaseConfig = $null
+    )
+    $cfg = New-EmptyWslConfig
+    if ($null -ne $BaseConfig) {
+        $cfg.Exists = [bool]$BaseConfig.Exists
+        if ($BaseConfig.ExtraWsl2) { foreach ($k in $BaseConfig.ExtraWsl2.Keys) { $cfg.ExtraWsl2[$k] = $BaseConfig.ExtraWsl2[$k] } }
+        if ($BaseConfig.ExtraExperimental) { foreach ($k in $BaseConfig.ExtraExperimental.Keys) { $cfg.ExtraExperimental[$k] = $BaseConfig.ExtraExperimental[$k] } }
+        if ($BaseConfig.ExtraSections) {
+            foreach ($sec in $BaseConfig.ExtraSections.Keys) {
+                $copySec = [ordered]@{}
+                foreach ($k in $BaseConfig.ExtraSections[$sec].Keys) { $copySec[$k] = $BaseConfig.ExtraSections[$sec][$k] }
+                $cfg.ExtraSections[$sec] = $copySec
+            }
+        }
+    }
+
+    $ram  = [math]::Max(2, $TotalRamGB)
+    $cpus = [math]::Max(1, $LogicalCpus)
+
+    switch ($Preset) {
+        'Light' {
+            $memGB  = [int][math]::Max(2, [math]::Floor($ram * 0.25))
+            $cpuCnt = [int][math]::Max(1, [math]::Floor($cpus * 0.25))
+            $cfg.Memory            = "${memGB}GB"
+            $cfg.Processors        = "$cpuCnt"
+            $cfg.Swap              = '1GB'
+            $cfg.AutoMemoryReclaim = 'gradual'
+            $cfg.SparseVhd         = 'true'
+        }
+        'Balanced' {
+            $memGB  = [int][math]::Max(2, [math]::Floor($ram * 0.50))
+            $cpuCnt = [int][math]::Max(1, [math]::Floor($cpus * 0.50))
+            $swapGB = [int][math]::Max(2, [math]::Floor($ram * 0.125))
+            $cfg.Memory            = "${memGB}GB"
+            $cfg.Processors        = "$cpuCnt"
+            $cfg.Swap              = "${swapGB}GB"
+            $cfg.AutoMemoryReclaim = 'gradual'
+            $cfg.SparseVhd         = 'true'
+        }
+        'Heavy' {
+            $memGB  = [int][math]::Max(4, [math]::Floor($ram * 0.75))
+            $cpuCnt = [int][math]::Max(2, [math]::Floor($cpus * 0.75))
+            if ($cpuCnt -gt $cpus) { $cpuCnt = $cpus }
+            $swapGB = [int][math]::Max(4, [math]::Floor($ram * 0.25))
+            $cfg.Memory            = "${memGB}GB"
+            $cfg.Processors        = "$cpuCnt"
+            $cfg.Swap              = "${swapGB}GB"
+            $cfg.AutoMemoryReclaim = 'disabled'
+            $cfg.SparseVhd         = 'false'
+        }
+        'Defaults' {
+            # All known overrides left empty (WSL defaults)
+        }
+    }
+    return $cfg
+}
+
+function Read-WslConfigFile {
+    param([string]$Path)
+    $cfgPath = Get-WslConfigPath -OverridePath $Path
+    $cfg = New-EmptyWslConfig
+    if (-not (Test-Path -LiteralPath $cfgPath)) { return $cfg }
+
+    $cfg.Exists = $true
+    try {
+        $raw = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
+    } catch {
+        return $cfg
+    }
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $cfg }
+
+    $raw = $raw.TrimStart([char]0xFEFF)
+    $currentSection = ''
+    foreach ($line in ($raw -split "`r?`n")) {
+        $t = $line.Trim()
+        if ([string]::IsNullOrWhiteSpace($t)) { continue }
+        if ($t.StartsWith('#') -or $t.StartsWith(';')) { continue }
+        if ($t -match '^\[([^\]]+)\]$') {
+            $currentSection = $matches[1].Trim()
+            continue
+        }
+        $eqIdx = $t.IndexOf('=')
+        if ($eqIdx -le 0) { continue }
+        $key = $t.Substring(0, $eqIdx).Trim()
+        $val = $t.Substring($eqIdx + 1).Trim()
+        $secLow = $currentSection.ToLowerInvariant()
+        $keyLow = $key.ToLowerInvariant()
+
+        if ($secLow -eq 'wsl2') {
+            switch ($keyLow) {
+                'memory'               { $cfg.Memory = $val }
+                'processors'           { $cfg.Processors = $val }
+                'swap'                 { $cfg.Swap = $val }
+                'localhostforwarding'  { $cfg.LocalhostForwarding = $val.ToLowerInvariant() }
+                'nestedvirtualization' { $cfg.NestedVirtualization = $val.ToLowerInvariant() }
+                'guiapplications'      { $cfg.GuiApplications = $val.ToLowerInvariant() }
+                'networkingmode'       { $cfg.NetworkingMode = $val.ToLowerInvariant() }
+                'dnstunneling'         { $cfg.DnsTunneling = $val.ToLowerInvariant() }
+                'firewall'             { $cfg.Firewall = $val.ToLowerInvariant() }
+                'autoproxy'            { $cfg.AutoProxy = $val.ToLowerInvariant() }
+                default                { $cfg.ExtraWsl2[$key] = $val }
+            }
+        } elseif ($secLow -eq 'experimental') {
+            switch ($keyLow) {
+                'automemoryreclaim'    { $cfg.AutoMemoryReclaim = $val.ToLowerInvariant() }
+                'sparsevhd'            { $cfg.SparseVhd = $val.ToLowerInvariant() }
+                'hostaddressloopback'  { $cfg.HostAddressLoopback = $val.ToLowerInvariant() }
+                default                { $cfg.ExtraExperimental[$key] = $val }
+            }
+        } elseif (-not [string]::IsNullOrWhiteSpace($currentSection)) {
+            if (-not $cfg.ExtraSections.Contains($currentSection)) {
+                $cfg.ExtraSections[$currentSection] = [ordered]@{}
+            }
+            $cfg.ExtraSections[$currentSection][$key] = $val
+        }
+    }
+    return $cfg
+}
+
+function Test-WslConfigValues {
+    param([Parameter(Mandatory = $true)]$Config)
+    $errors = [System.Collections.Generic.List[string]]::new()
+
+    $mem = if ($null -ne $Config.Memory) { $Config.Memory.Trim() } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($mem) -and $mem -notmatch '^\d+(?:\.\d+)?(?:B|KB|MB|GB|TB)$') {
+        $errors.Add("Memory must be a size like '4GB', '8192MB', or blank for default.")
+    }
+
+    $procs = if ($null -ne $Config.Processors) { $Config.Processors.Trim() } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($procs)) {
+        $parsedInt = 0
+        if (-not [int]::TryParse($procs, [ref]$parsedInt) -or $parsedInt -lt 1) {
+            $errors.Add("Processors must be a positive whole number (e.g., 4) or blank for default.")
+        }
+    }
+
+    $swap = if ($null -ne $Config.Swap) { $Config.Swap.Trim() } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($swap) -and $swap -ne '0' -and $swap -notmatch '^\d+(?:\.\d+)?(?:B|KB|MB|GB|TB)$') {
+        $errors.Add("Swap must be '0', a size like '2GB' / '512MB', or blank for default.")
+    }
+
+    return [PSCustomObject]@{
+        IsValid = ($errors.Count -eq 0)
+        Errors  = @($errors)
+    }
+}
+
+function ConvertTo-WslConfigIni {
+    param([Parameter(Mandatory = $true)]$Config)
+    $sb = New-Object System.Text.StringBuilder
+
+    $wsl2Lines = [System.Collections.Generic.List[string]]::new()
+    $knownWsl2 = @(
+        @{ Key = 'memory';               Val = $Config.Memory }
+        @{ Key = 'processors';           Val = $Config.Processors }
+        @{ Key = 'swap';                 Val = $Config.Swap }
+        @{ Key = 'localhostForwarding';  Val = $Config.LocalhostForwarding }
+        @{ Key = 'nestedVirtualization'; Val = $Config.NestedVirtualization }
+        @{ Key = 'guiApplications';      Val = $Config.GuiApplications }
+        @{ Key = 'networkingMode';       Val = $Config.NetworkingMode }
+        @{ Key = 'dnsTunneling';         Val = $Config.DnsTunneling }
+        @{ Key = 'firewall';             Val = $Config.Firewall }
+        @{ Key = 'autoProxy';            Val = $Config.AutoProxy }
+    )
+    foreach ($item in $knownWsl2) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$item.Val)) {
+            $wsl2Lines.Add("$($item.Key)=$(([string]$item.Val).Trim())")
+        }
+    }
+    if ($Config.ExtraWsl2) {
+        foreach ($k in $Config.ExtraWsl2.Keys) {
+            $wsl2Lines.Add("$k=$($Config.ExtraWsl2[$k])")
+        }
+    }
+
+    $expLines = [System.Collections.Generic.List[string]]::new()
+    $knownExp = @(
+        @{ Key = 'autoMemoryReclaim';   Val = $Config.AutoMemoryReclaim }
+        @{ Key = 'sparseVhd';           Val = $Config.SparseVhd }
+        @{ Key = 'hostAddressLoopback'; Val = $Config.HostAddressLoopback }
+    )
+    foreach ($item in $knownExp) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$item.Val)) {
+            $expLines.Add("$($item.Key)=$(([string]$item.Val).Trim())")
+        }
+    }
+    if ($Config.ExtraExperimental) {
+        foreach ($k in $Config.ExtraExperimental.Keys) {
+            $expLines.Add("$k=$($Config.ExtraExperimental[$k])")
+        }
+    }
+
+    if ($wsl2Lines.Count -gt 0) {
+        [void]$sb.AppendLine('[wsl2]')
+        foreach ($l in $wsl2Lines) { [void]$sb.AppendLine($l) }
+    }
+
+    if ($expLines.Count -gt 0) {
+        if ($sb.Length -gt 0) { [void]$sb.AppendLine('') }
+        [void]$sb.AppendLine('[experimental]')
+        foreach ($l in $expLines) { [void]$sb.AppendLine($l) }
+    }
+
+    if ($Config.ExtraSections) {
+        foreach ($sec in $Config.ExtraSections.Keys) {
+            $secMap = $Config.ExtraSections[$sec]
+            if ($secMap -and $secMap.Count -gt 0) {
+                if ($sb.Length -gt 0) { [void]$sb.AppendLine('') }
+                [void]$sb.AppendLine("[$sec]")
+                foreach ($k in $secMap.Keys) { [void]$sb.AppendLine("$k=$($secMap[$k])") }
+            }
+        }
+    }
+
+    return $sb.ToString()
+}
+
+function Save-WslConfigFile {
+    param(
+        [Parameter(Mandatory = $true)]$Config,
+        [string]$Path,
+        [switch]$CreateBackup
+    )
+    $cfgPath = Get-WslConfigPath -OverridePath $Path
+    $parentDir = Split-Path -Parent $cfgPath
+    if (-not [string]::IsNullOrWhiteSpace($parentDir) -and -not (Test-Path -LiteralPath $parentDir)) {
+        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+    }
+    $backupPath = $null
+    if ($CreateBackup -and (Test-Path -LiteralPath $cfgPath)) {
+        $backupPath = "$cfgPath.bak"
+        Copy-Item -LiteralPath $cfgPath -Destination $backupPath -Force
+    }
+    $iniText = ConvertTo-WslConfigIni -Config $Config
+    [System.IO.File]::WriteAllText($cfgPath, $iniText, [System.Text.UTF8Encoding]::new($false))
+    return [PSCustomObject]@{
+        Path       = $cfgPath
+        BackupPath = $backupPath
+        Content    = $iniText
+    }
+}
+
+function Get-WslConfigDialogXaml {
+    return @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="WSL2 Configuration (.wslconfig)" Height="690" Width="780" MinHeight="600" MinWidth="700"
+        WindowStartupLocation="CenterOwner" Background="#1E1E1E" Foreground="#D4D4D4" FontFamily="Segoe UI">
+    <Window.Resources>
+        <Style TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#D4D4D4"/>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="#2D2D30"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#46464A"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="6,4"/>
+            <Setter Property="CaretBrush" Value="#FFFFFF"/>
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Background" Value="#2D2D30"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#46464A"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="6,4"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton Name="ToggleButton" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                          Focusable="False" IsChecked="{Binding Path=IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" ClickMode="Press">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="2">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="22"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Path Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center" Data="M 0 0 L 4 4 L 8 0 Z" Fill="#CCCCCC"/>
+                                            </Grid>
+                                        </Border>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <ContentPresenter Name="ContentSite" IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              Margin="8,4,26,4" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                            <Popup Name="Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" Focusable="False" PopupAnimation="Slide">
+                                <Grid Name="DropDown" SnapsToDevicePixels="True" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="200">
+                                    <Border Background="#2D2D30" BorderBrush="#555555" BorderThickness="1" CornerRadius="2"/>
+                                    <ScrollViewer Margin="2" SnapsToDevicePixels="True">
+                                        <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/>
+                                    </ScrollViewer>
+                                </Grid>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="Background" Value="#2D2D30"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="Padding" Value="8,5"/>
+            <Style.Triggers>
+                <Trigger Property="IsHighlighted" Value="True">
+                    <Setter Property="Background" Value="#007ACC"/>
+                    <Setter Property="Foreground" Value="#FFFFFF"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="#3E3E42"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#555555"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="12,6"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="3">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Background" Value="#54545C"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter Property="Background" Value="#007ACC"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Background" Value="#2D2D30"/>
+                                <Setter Property="Foreground" Value="#666666"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <StackPanel Grid.Row="0" Margin="0,0,0,10">
+            <TextBlock Text="WSL2 Global Configuration (.wslconfig)" FontSize="17" FontWeight="Bold" Foreground="#0098FF"/>
+            <DockPanel Margin="0,3,0,0">
+                <TextBlock Name="WslCfgPathText" Text="File: %USERPROFILE%\.wslconfig" Foreground="#AAAAAA" FontSize="12"/>
+                <TextBlock Name="WslCfgHostText" Text="Host: detecting..." Foreground="#73D96B" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Right" DockPanel.Dock="Right"/>
+            </DockPanel>
+        </StackPanel>
+
+        <!-- Hardware-Aware Presets Bar -->
+        <Border Grid.Row="1" Background="#252526" BorderBrush="#3E3E42" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,12">
+            <DockPanel>
+                <TextBlock Text="Presets:" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                <WrapPanel>
+                    <Button Name="WslCfgPresetLightBtn" Content="Light (25%)" Padding="10,4" Margin="0,0,8,0" ToolTip="25% host RAM &amp; CPUs, 1GB swap, gradual memory reclaim, sparse VHD."/>
+                    <Button Name="WslCfgPresetBalancedBtn" Content="Balanced (50%)" Padding="10,4" Margin="0,0,8,0" ToolTip="50% host RAM &amp; CPUs, gradual memory reclaim, sparse VHD."/>
+                    <Button Name="WslCfgPresetHeavyBtn" Content="Heavy (75%)" Padding="10,4" Margin="0,0,8,0" ToolTip="75% host RAM &amp; CPUs, larger swap, memory reclaim disabled."/>
+                    <Button Name="WslCfgPresetDefaultsBtn" Content="Reset to Defaults" Padding="10,4" Foreground="#FFB74D" ToolTip="Clears all overrides so WSL2 uses built-in Windows defaults."/>
+                </WrapPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Settings Form + Live Preview -->
+        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Margin="0,0,0,10">
+            <StackPanel>
+                <Grid Margin="0,0,0,12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="16"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Left Column: [wsl2] Resources & Features -->
+                    <Border Grid.Column="0" Background="#252526" BorderBrush="#3E3E42" BorderThickness="1" CornerRadius="4" Padding="12">
+                        <StackPanel>
+                            <TextBlock Text="Resources &amp; Features ([wsl2])" FontWeight="SemiBold" FontSize="13" Foreground="#0098FF" Margin="0,0,0,10"/>
+
+                            <TextBlock Text="Memory Limit (e.g. 4GB, 8GB; blank = default 50%)" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                            <TextBox Name="WslCfgMemoryBox" Margin="0,0,0,8" ToolTip="Maximum RAM assigned to the WSL2 VM (e.g. 4GB, 8192MB). Leave blank for WSL default."/>
+
+                            <TextBlock Text="Logical Processors (e.g. 4; blank = all CPUs)" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                            <TextBox Name="WslCfgProcessorsBox" Margin="0,0,0,8" ToolTip="Number of logical CPU cores assigned to the WSL2 VM. Leave blank for all host CPUs."/>
+
+                            <TextBlock Text="Swap Size (e.g. 2GB, 0 to disable; blank = default)" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                            <TextBox Name="WslCfgSwapBox" Margin="0,0,0,8" ToolTip="Swap space size for the WSL2 VM (e.g. 2GB, 0). Leave blank for WSL default (25% RAM)."/>
+
+                            <TextBlock Text="Localhost Forwarding" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                            <ComboBox Name="WslCfgLocalhostCombo" Margin="0,0,0,8" ToolTip="Bind WSL2 ports to Windows localhost automatically.">
+                                <ComboBoxItem Content="Default" Tag=""/>
+                                <ComboBoxItem Content="true" Tag="true"/>
+                                <ComboBoxItem Content="false" Tag="false"/>
+                            </ComboBox>
+
+                            <TextBlock Text="Nested Virtualization" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                            <ComboBox Name="WslCfgNestedVirtCombo" Margin="0,0,0,8" ToolTip="Allow running nested VMs (KVM/QEMU) inside WSL2.">
+                                <ComboBoxItem Content="Default" Tag=""/>
+                                <ComboBoxItem Content="true" Tag="true"/>
+                                <ComboBoxItem Content="false" Tag="false"/>
+                            </ComboBox>
+
+                            <TextBlock Text="GUI Applications (WSLg)" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                            <ComboBox Name="WslCfgGuiAppsCombo" ToolTip="Enable or disable Linux GUI app support (WSLg).">
+                                <ComboBoxItem Content="Default" Tag=""/>
+                                <ComboBoxItem Content="true" Tag="true"/>
+                                <ComboBoxItem Content="false" Tag="false"/>
+                            </ComboBox>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Right Column: Networking & Experimental -->
+                    <StackPanel Grid.Column="2">
+                        <Border Background="#252526" BorderBrush="#3E3E42" BorderThickness="1" CornerRadius="4" Padding="12" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="Networking ([wsl2])" FontWeight="SemiBold" FontSize="13" Foreground="#0098FF" Margin="0,0,0,10"/>
+
+                                <TextBlock Text="Networking Mode" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                                <ComboBox Name="WslCfgNetModeCombo" Margin="0,0,0,8" ToolTip="nat (default), mirrored (Win11 22H2+ shares Windows network interfaces), or virtioproxy.">
+                                    <ComboBoxItem Content="Default" Tag=""/>
+                                    <ComboBoxItem Content="nat" Tag="nat"/>
+                                    <ComboBoxItem Content="mirrored" Tag="mirrored"/>
+                                    <ComboBoxItem Content="virtioproxy" Tag="virtioproxy"/>
+                                </ComboBox>
+
+                                <TextBlock Text="DNS Tunneling" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                                <ComboBox Name="WslCfgDnsTunnelCombo" Margin="0,0,0,8" ToolTip="Improve VPN/corporate DNS compatibility by tunneling DNS requests through Windows.">
+                                    <ComboBoxItem Content="Default" Tag=""/>
+                                    <ComboBoxItem Content="true" Tag="true"/>
+                                    <ComboBoxItem Content="false" Tag="false"/>
+                                </ComboBox>
+
+                                <TextBlock Text="Windows Firewall Integration" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                                <ComboBox Name="WslCfgFirewallCombo" Margin="0,0,0,8" ToolTip="Allow Windows Firewall rules to filter WSL network traffic.">
+                                    <ComboBoxItem Content="Default" Tag=""/>
+                                    <ComboBoxItem Content="true" Tag="true"/>
+                                    <ComboBoxItem Content="false" Tag="false"/>
+                                </ComboBox>
+
+                                <TextBlock Text="Auto Proxy" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                                <ComboBox Name="WslCfgAutoProxyCombo" ToolTip="Automatically inherit Windows HTTP proxy settings inside WSL.">
+                                    <ComboBoxItem Content="Default" Tag=""/>
+                                    <ComboBoxItem Content="true" Tag="true"/>
+                                    <ComboBoxItem Content="false" Tag="false"/>
+                                </ComboBox>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="#252526" BorderBrush="#3E3E42" BorderThickness="1" CornerRadius="4" Padding="12">
+                            <StackPanel>
+                                <TextBlock Text="Experimental ([experimental])" FontWeight="SemiBold" FontSize="13" Foreground="#0098FF" Margin="0,0,0,10"/>
+
+                                <TextBlock Text="Auto Memory Reclaim" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                                <ComboBox Name="WslCfgReclaimCombo" Margin="0,0,0,8" ToolTip="Automatically release cached WSL2 memory back to Windows (gradual or dropcache).">
+                                    <ComboBoxItem Content="Default" Tag=""/>
+                                    <ComboBoxItem Content="disabled" Tag="disabled"/>
+                                    <ComboBoxItem Content="gradual" Tag="gradual"/>
+                                    <ComboBoxItem Content="dropcache" Tag="dropcache"/>
+                                </ComboBox>
+
+                                <TextBlock Text="Sparse VHD (auto-shrink disk)" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                                <ComboBox Name="WslCfgSparseVhdCombo" Margin="0,0,0,8" ToolTip="Automatically allow newly created WSL2 virtual disks to shrink when files are deleted.">
+                                    <ComboBoxItem Content="Default" Tag=""/>
+                                    <ComboBoxItem Content="true" Tag="true"/>
+                                    <ComboBoxItem Content="false" Tag="false"/>
+                                </ComboBox>
+
+                                <TextBlock Text="Host Address Loopback" FontSize="11" Foreground="#BBBBBB" Margin="0,0,0,3"/>
+                                <ComboBox Name="WslCfgHostLoopbackCombo" ToolTip="Allow mirrored-mode WSL2 containers to connect to Windows via host IP address.">
+                                    <ComboBoxItem Content="Default" Tag=""/>
+                                    <ComboBoxItem Content="true" Tag="true"/>
+                                    <ComboBoxItem Content="false" Tag="false"/>
+                                </ComboBox>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Grid>
+
+                <!-- Read-Only Live INI Preview -->
+                <Border Background="#252526" BorderBrush="#3E3E42" BorderThickness="1" CornerRadius="4" Padding="10">
+                    <StackPanel>
+                        <TextBlock Text="Live .wslconfig Preview (custom keys in existing file are preserved)" FontSize="11" FontWeight="SemiBold" Foreground="#AAAAAA" Margin="0,0,0,5"/>
+                        <TextBox Name="WslCfgPreviewBox" IsReadOnly="True" AcceptsReturn="True" Height="105" FontFamily="Consolas" FontSize="12"
+                                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Background="#1B1B1C" Foreground="#D4D4D4" BorderBrush="#333337"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Validation Error Banner -->
+        <TextBlock Name="WslCfgValidationText" Grid.Row="3" Foreground="#FF6B6B" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap" Visibility="Collapsed" Margin="0,0,0,8"/>
+
+        <!-- Footer -->
+        <DockPanel Grid.Row="4">
+            <TextBlock Text="Existing .wslconfig is backed up to .wslconfig.bak before saving." Foreground="#888888" FontSize="11" VerticalAlignment="Center"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" DockPanel.Dock="Right">
+                <Button Name="WslCfgCancelBtn" Content="Cancel" Margin="0,0,8,0"/>
+                <Button Name="WslCfgSaveBtn" Content="Save" Margin="0,0,8,0" Foreground="#73D96B"/>
+                <Button Name="WslCfgSaveRestartBtn" Content="Save &amp; Restart WSL" Background="#007ACC" BorderBrush="#0098FF"/>
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</Window>
+'@
+}
+
 #endregion
 
 #region Optimize & Customize Catalog Engine (Winhance v26.11.27 + O&O)
@@ -2179,7 +3024,7 @@ function Get-JobConflictGroup {
     )
 
     switch ($Action) {
-        { $_ -in @('Search', 'Installed', 'ShowDetails', 'WinBackup_Verify', 'ScanOptimizeStates') } {
+        { $_ -in @('Search', 'Installed', 'ShowDetails', 'WinBackup_Verify', 'ScanOptimizeStates', 'UtilWslStatus') } {
             return 'None'
         }
         { $_ -in @('Install', 'Uninstall', 'Update', 'PinSync', 'UtilWingetRepair', 'UtilInstallChoco') } {
@@ -5759,6 +6604,77 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                 </StackPanel>
                             </Border>
                         </UniformGrid>
+
+                        <!-- Full-Width WSL2 & Linux Subsystem Card -->
+                        <Border Background="{StaticResource ControlBackground}" BorderBrush="{StaticResource ControlBorder}" BorderThickness="1" CornerRadius="5" Padding="15" Margin="0,0,0,15">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="WSL2 &amp; Linux Subsystem" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center"/>
+                                    <Button Grid.Column="1" Name="UtilWslRefreshBtn" Content="Refresh Status" Padding="10,5" FontSize="12"/>
+                                </Grid>
+                                <TextBlock Text="Enable Windows Subsystem for Linux (WSL2), update the WSL kernel, install or unregister Linux distributions, or disable WSL2 features." TextWrapping="Wrap" Foreground="#AAAAAA" Margin="0,0,0,10"/>
+
+                                <!-- Live Status Strip -->
+                                <Border Background="#252526" BorderBrush="#3E3E42" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,12">
+                                    <StackPanel>
+                                        <DockPanel Margin="0,0,0,4">
+                                            <TextBlock Text="Status: " Foreground="#AAAAAA" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                            <TextBlock Name="WslStatusBadge" Text="Not checked yet (click Refresh Status)" Foreground="#FFB74D" FontWeight="Bold" VerticalAlignment="Center"/>
+                                        </DockPanel>
+                                        <TextBlock Name="WslFeatureStatusText" Text="Features: WSL [Unknown]  |  Virtual Machine Platform [Unknown]  |  Default Version: Unknown" Foreground="#CCCCCC" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,2"/>
+                                        <TextBlock Name="WslInstalledSummaryText" Text="Installed Distributions: None detected" Foreground="#AAAAAA" FontSize="12" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Primary WSL2 Setup & Management Buttons -->
+                                <WrapPanel Margin="0,0,0,8">
+                                    <Button Name="UtilWslSetupBtn" Content="Setup WSL2" Padding="12,8" Margin="0,0,10,8" ToolTip="Enables WSL &amp; VirtualMachinePlatform features via DISM, updates WSL, and sets WSL 2 as default."/>
+                                    <Button Name="UtilWslUpdateBtn" Content="Update WSL" Padding="12,8" Margin="0,0,10,8" ToolTip="Runs 'wsl --update' to update the WSL kernel and subsystem."/>
+                                    <Button Name="UtilWslShutdownBtn" Content="Shutdown WSL" Padding="12,8" Margin="0,0,10,8" ToolTip="Runs 'wsl --shutdown' to immediately terminate all running distributions and the WSL2 lightweight VM."/>
+                                    <Button Name="UtilWslConfigBtn" Content="Configure .wslconfig..." Padding="12,8" Margin="0,0,10,8" ToolTip="Configure global WSL2 memory, CPU, swap, networking, and experimental settings (~/.wslconfig)."/>
+                                    <Button Name="UtilWslDisableBtn" Content="Disable WSL2 Features" Foreground="#FF8A80" Padding="12,8" Margin="0,0,10,8" ToolTip="Disables Microsoft-Windows-Subsystem-Linux and VirtualMachinePlatform optional features via DISM."/>
+                                </WrapPanel>
+
+                                <!-- Distro Install & Unregister Controls -->
+                                <Grid Margin="0,4,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="20"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+
+                                    <!-- Left: Install Distro -->
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="Install Linux Distribution" FontWeight="SemiBold" Foreground="#CCCCCC" FontSize="12" Margin="0,0,0,6"/>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <ComboBox Name="UtilWslDistroCombo" Grid.Column="0" DisplayMemberPath="Display" SelectedValuePath="Name" Margin="0,0,8,0" VerticalContentAlignment="Center"/>
+                                            <Button Name="UtilWslInstallDistroBtn" Grid.Column="1" Content="Install Distro" Padding="12,6" ToolTip="Installs the selected Linux distribution silently (--no-launch)."/>
+                                        </Grid>
+                                    </StackPanel>
+
+                                    <!-- Right: Unregister Installed Distro -->
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="Installed Distributions" FontWeight="SemiBold" Foreground="#CCCCCC" FontSize="12" Margin="0,0,0,6"/>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <ComboBox Name="UtilWslInstalledCombo" Grid.Column="0" DisplayMemberPath="Display" SelectedValuePath="Name" Margin="0,0,8,0" VerticalContentAlignment="Center" IsEnabled="False"/>
+                                            <Button Name="UtilWslUnregisterBtn" Grid.Column="1" Content="Unregister Distro" Foreground="#FF8A80" Padding="12,6" IsEnabled="False" ToolTip="Permanently deletes the selected WSL distribution and all files inside it."/>
+                                        </Grid>
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
                         
                     </StackPanel>
                 </ScrollViewer>
@@ -6144,6 +7060,83 @@ $UtilImportODBCBtn = $Window.FindName("UtilImportODBCBtn")
 $ChkHibernate = $Window.FindName("ChkHibernate")
 $ChkFastStartup = $Window.FindName("ChkFastStartup")
 $PowerBlockedWarning = $Window.FindName("PowerBlockedWarning")
+$UtilWslRefreshBtn = $Window.FindName("UtilWslRefreshBtn")
+$WslStatusBadge = $Window.FindName("WslStatusBadge")
+$WslFeatureStatusText = $Window.FindName("WslFeatureStatusText")
+$WslInstalledSummaryText = $Window.FindName("WslInstalledSummaryText")
+$UtilWslSetupBtn = $Window.FindName("UtilWslSetupBtn")
+$UtilWslUpdateBtn = $Window.FindName("UtilWslUpdateBtn")
+$UtilWslShutdownBtn = $Window.FindName("UtilWslShutdownBtn")
+$UtilWslConfigBtn = $Window.FindName("UtilWslConfigBtn")
+$UtilWslDisableBtn = $Window.FindName("UtilWslDisableBtn")
+$UtilWslDistroCombo = $Window.FindName("UtilWslDistroCombo")
+$UtilWslInstallDistroBtn = $Window.FindName("UtilWslInstallDistroBtn")
+$UtilWslInstalledCombo = $Window.FindName("UtilWslInstalledCombo")
+$UtilWslUnregisterBtn = $Window.FindName("UtilWslUnregisterBtn")
+
+# Initialize WSL2 Distro ComboBox with curated fallback list
+$script:WslInstalledDistros = @()
+$UtilWslDistroCombo.ItemsSource = @(Get-WslCuratedDistros)
+if ($UtilWslDistroCombo.Items.Count -gt 0) { $UtilWslDistroCombo.SelectedIndex = 0 }
+
+function Update-WslUiState {
+    param($StatusInfo)
+    if ($null -eq $StatusInfo) { return }
+
+    $wslFeat = if ($StatusInfo.WslFeatureState) { $StatusInfo.WslFeatureState } else { 'Unknown' }
+    $vmpFeat = if ($StatusInfo.VmpFeatureState) { $StatusInfo.VmpFeatureState } else { 'Unknown' }
+    $defVer  = if ($null -ne $StatusInfo.DefaultVersion) { $StatusInfo.DefaultVersion } else { 'Unknown' }
+
+    if ($wslFeat -match 'Pending' -or $vmpFeat -match 'Pending') {
+        $WslStatusBadge.Text = "Reboot Required to Complete WSL2 Feature Changes"
+        $WslStatusBadge.Foreground = "#FFB74D"
+    } elseif ($wslFeat -eq 'Enabled' -and $vmpFeat -eq 'Enabled') {
+        $WslStatusBadge.Text = if ($defVer -eq 2) { "WSL2 Ready" } else { "WSL Features Enabled (Default Version: $defVer)" }
+        $WslStatusBadge.Foreground = "#73D96B"
+    } elseif ($StatusInfo.WslExeFound -and $defVer -eq 2) {
+        $WslStatusBadge.Text = "WSL2 Ready"
+        $WslStatusBadge.Foreground = "#73D96B"
+    } else {
+        $WslStatusBadge.Text = "Not Configured"
+        $WslStatusBadge.Foreground = "#FFB74D"
+    }
+
+    $WslFeatureStatusText.Text = "Features: WSL [$wslFeat]  |  Virtual Machine Platform [$vmpFeat]  |  Default Version: $defVer"
+
+    $installed = @($StatusInfo.InstalledDistros)
+    $script:WslInstalledDistros = $installed
+    if ($installed.Count -gt 0) {
+        $summaryParts = foreach ($d in $installed) { $d.Display }
+        $WslInstalledSummaryText.Text = "Installed Distributions ($($installed.Count)): $($summaryParts -join '  |  ')"
+        $prevSel = if ($UtilWslInstalledCombo.SelectedItem) { $UtilWslInstalledCombo.SelectedItem.Name } else { $null }
+        $UtilWslInstalledCombo.ItemsSource = $installed
+        $UtilWslInstalledCombo.IsEnabled = $true
+        $selIdx = 0
+        if ($prevSel) {
+            for ($i = 0; $i -lt $installed.Count; $i++) {
+                if ($installed[$i].Name -eq $prevSel) { $selIdx = $i; break }
+            }
+        }
+        $UtilWslInstalledCombo.SelectedIndex = $selIdx
+        $UtilWslUnregisterBtn.IsEnabled = $isActualAdmin
+    } else {
+        $WslInstalledSummaryText.Text = "Installed Distributions: None installed"
+        $UtilWslInstalledCombo.ItemsSource = $null
+        $UtilWslInstalledCombo.IsEnabled = $false
+        $UtilWslUnregisterBtn.IsEnabled = $false
+    }
+
+    $onlineDistros = @($StatusInfo.OnlineDistros)
+    if ($onlineDistros.Count -gt 0) {
+        $prevOnline = if ($UtilWslDistroCombo.SelectedItem) { $UtilWslDistroCombo.SelectedItem.Name } else { 'Ubuntu' }
+        $UtilWslDistroCombo.ItemsSource = $onlineDistros
+        $selIdx = 0
+        for ($i = 0; $i -lt $onlineDistros.Count; $i++) {
+            if ($onlineDistros[$i].Name -eq $prevOnline) { $selIdx = $i; break }
+        }
+        $UtilWslDistroCombo.SelectedIndex = $selIdx
+    }
+}
 
 # --- Boot & Power toggles ---
 function Get-HibernateEnabled {
@@ -7054,6 +8047,12 @@ if ($isActualAdmin) {
     $UtilImportODBCBtn.IsEnabled = $false
     $ChkHibernate.IsEnabled = $false
     $ChkFastStartup.IsEnabled = $false
+    $UtilWslSetupBtn.IsEnabled = $false
+    $UtilWslUpdateBtn.IsEnabled = $false
+    $UtilWslShutdownBtn.IsEnabled = $false
+    $UtilWslDisableBtn.IsEnabled = $false
+    $UtilWslInstallDistroBtn.IsEnabled = $false
+    $UtilWslUnregisterBtn.IsEnabled = $false
     
     # Standard user: HKCU customizations remain enabled; HKLM/System settings are locked individually
     $OptimizeAdminWarning.Visibility = 'Visible'
@@ -7231,6 +8230,17 @@ function New-WorkerRunspacePool {
         'ConvertFrom-ChocoOutdated',
         'ConvertFrom-WingetPinOutput',
         'ConvertFrom-ChocoPinOutput',
+        'Format-WslText',
+        'Get-WslCuratedDistros',
+        'ConvertFrom-WslListVerbose',
+        'ConvertFrom-WslListOnline',
+        'ConvertFrom-WslStatusOutput',
+        'ConvertFrom-DismFeatureState',
+        'Test-DismRebootRequired',
+        'ConvertFrom-WmiFeatureInstallState',
+        'ConvertFrom-CbsPackageState',
+        'Get-WslFeatureStatesFast',
+        'Invoke-WslCommandWithTimeout',
         'Split-CommandLine',
         'Get-OptProp',
         'Get-OptimizeCategoryDefinitions',
@@ -8269,6 +9279,256 @@ $bgJobBlock = {
                 }
                 $Hash.Result = "Success"
             }
+            'UtilWslStatus' {
+                $isOnlineFlag = [bool]$Query
+                $wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
+                $wslFound = ($null -ne $wslCmd)
+
+                $featStates = Get-WslFeatureStatesFast -IsAdmin ([bool]$IsAdmin)
+                $wslFeat = $featStates.WslFeatureState
+                $vmpFeat = $featStates.VmpFeatureState
+
+                $statusParsed = [PSCustomObject]@{ DefaultVersion = $null; DefaultDistribution = $null; KernelVersion = $null; RawLines = @() }
+                $installedDistros = @()
+                $onlineDistros = @()
+
+                if ($wslFound) {
+                    $stRes = Invoke-WslCommandWithTimeout -Arguments '--status' -TimeoutMs 4000
+                    $wslReadyForCli = (-not $stRes.TimedOut -and $stRes.ExitCode -eq 0)
+                    if ($stRes.Output.Count -gt 0) {
+                        $statusParsed = ConvertFrom-WslStatusOutput -RawLines $stRes.Output
+                    }
+                    if ($wslReadyForCli -or $wslFeat -eq 'Enabled') {
+                        $lvRes = Invoke-WslCommandWithTimeout -Arguments '--list --verbose' -TimeoutMs 4000
+                        if (-not $lvRes.TimedOut -and $lvRes.Output.Count -gt 0) {
+                            $installedDistros = @(ConvertFrom-WslListVerbose -RawLines $lvRes.Output)
+                        }
+                        if ($isOnlineFlag) {
+                            $onRes = Invoke-WslCommandWithTimeout -Arguments '--list --online' -TimeoutMs 5000
+                            if (-not $onRes.TimedOut -and $onRes.Output.Count -gt 0) {
+                                $onlineDistros = @(ConvertFrom-WslListOnline -RawLines $onRes.Output)
+                            }
+                        }
+                    }
+                }
+
+                $Hash.Result = [PSCustomObject]@{
+                    WslExeFound         = $wslFound
+                    WslFeatureState     = $wslFeat
+                    VmpFeatureState     = $vmpFeat
+                    DefaultVersion      = $statusParsed.DefaultVersion
+                    DefaultDistribution = $statusParsed.DefaultDistribution
+                    KernelVersion       = $statusParsed.KernelVersion
+                    InstalledDistros    = $installedDistros
+                    OnlineDistros       = $onlineDistros
+                }
+            }
+            'UtilWslSetup' {
+                $isOnlineFlag = [bool]$Query
+                $prevUtf8 = $env:WSL_UTF8
+                $env:WSL_UTF8 = '1'
+                $rebootRequired = $false
+                $hasError = $false
+                try {
+                    $Hash.LogQueue.Enqueue(">>> [1/4] Enabling 'Microsoft-Windows-Subsystem-Linux' feature...")
+                    & DISM.exe /Online /Enable-Feature /FeatureName:Microsoft-Windows-Subsystem-Linux /All /NoRestart /English 2>&1 | ForEach-Object {
+                        foreach ($l in (Format-WslText $_)) { if (-not [string]::IsNullOrWhiteSpace($l)) { $Hash.LogQueue.Enqueue($l) } }
+                    }
+                    $rc1 = $LASTEXITCODE
+                    if (Test-DismRebootRequired -ExitCode $rc1) {
+                        $rebootRequired = $true
+                        $Hash.LogQueue.Enqueue("    [OK] WSL feature enabled (reboot required).")
+                    } elseif ($rc1 -eq 0) {
+                        $Hash.LogQueue.Enqueue("    [OK] WSL feature enabled.")
+                    } else {
+                        $hasError = $true
+                        $Hash.LogQueue.Enqueue("    [ERROR] DISM exited with code $rc1 while enabling WSL.")
+                    }
+
+                    $Hash.LogQueue.Enqueue("`r`n>>> [2/4] Enabling 'VirtualMachinePlatform' feature...")
+                    & DISM.exe /Online /Enable-Feature /FeatureName:VirtualMachinePlatform /All /NoRestart /English 2>&1 | ForEach-Object {
+                        foreach ($l in (Format-WslText $_)) { if (-not [string]::IsNullOrWhiteSpace($l)) { $Hash.LogQueue.Enqueue($l) } }
+                    }
+                    $rc2 = $LASTEXITCODE
+                    if (Test-DismRebootRequired -ExitCode $rc2) {
+                        $rebootRequired = $true
+                        $Hash.LogQueue.Enqueue("    [OK] Virtual Machine Platform enabled (reboot required).")
+                    } elseif ($rc2 -eq 0) {
+                        $Hash.LogQueue.Enqueue("    [OK] Virtual Machine Platform enabled.")
+                    } else {
+                        $hasError = $true
+                        $Hash.LogQueue.Enqueue("    [ERROR] DISM exited with code $rc2 while enabling VirtualMachinePlatform.")
+                    }
+
+                    $wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
+                    if ($null -ne $wslCmd -and -not $rebootRequired) {
+                        if ($isOnlineFlag) {
+                            $Hash.LogQueue.Enqueue("`r`n>>> [3/4] Updating WSL kernel and subsystem (wsl --update)...")
+                            & wsl.exe --update 2>&1 | ForEach-Object {
+                                foreach ($l in (Format-WslText $_)) { if (-not [string]::IsNullOrWhiteSpace($l)) { $Hash.LogQueue.Enqueue($l) } }
+                            }
+                            if (Test-DismRebootRequired -ExitCode $LASTEXITCODE) { $rebootRequired = $true }
+                        } else {
+                            $Hash.LogQueue.Enqueue("`r`n>>> [3/4] Skipping 'wsl --update' (Offline Mode).")
+                        }
+
+                        $Hash.LogQueue.Enqueue("`r`n>>> [4/4] Setting WSL default version to 2...")
+                        & wsl.exe --set-default-version 2 2>&1 | ForEach-Object {
+                            foreach ($l in (Format-WslText $_)) { if (-not [string]::IsNullOrWhiteSpace($l)) { $Hash.LogQueue.Enqueue($l) } }
+                        }
+                        if ($LASTEXITCODE -eq 0) {
+                            $Hash.LogQueue.Enqueue("    [OK] Default WSL version set to 2.")
+                        } else {
+                            $Hash.LogQueue.Enqueue("    [WARN] 'wsl --set-default-version 2' returned code $LASTEXITCODE (may require reboot first).")
+                        }
+                    } elseif ($rebootRequired) {
+                        $Hash.LogQueue.Enqueue("`r`n>>> [INFO] A system restart is required to finish enabling WSL2 features.")
+                        $Hash.LogQueue.Enqueue("    After rebooting, run 'Update WSL' or install a Linux distribution from this panel.")
+                    } else {
+                        $Hash.LogQueue.Enqueue("`r`n>>> [WARN] wsl.exe was not found on PATH yet. Reboot to complete feature installation.")
+                    }
+
+                    $Hash.Result = [PSCustomObject]@{
+                        Success        = (-not $hasError)
+                        RebootRequired = $rebootRequired
+                    }
+                } finally {
+                    $env:WSL_UTF8 = $prevUtf8
+                }
+            }
+            'UtilWslUpdate' {
+                $prevUtf8 = $env:WSL_UTF8
+                $env:WSL_UTF8 = '1'
+                try {
+                    $Hash.LogQueue.Enqueue(">>> Updating WSL (wsl --update)...")
+                    & wsl.exe --update 2>&1 | ForEach-Object {
+                        foreach ($l in (Format-WslText $_)) { if (-not [string]::IsNullOrWhiteSpace($l)) { $Hash.LogQueue.Enqueue($l) } }
+                    }
+                    $rc = $LASTEXITCODE
+                    $Hash.LogQueue.Enqueue("$(if ($rc -eq 0) { '[+] WSL update completed.' } else { "[-] wsl --update exited with code $rc." })")
+                    $Hash.Result = [PSCustomObject]@{ Success = ($rc -eq 0); ExitCode = $rc }
+                } finally {
+                    $env:WSL_UTF8 = $prevUtf8
+                }
+            }
+            'UtilWslShutdown' {
+                $prevUtf8 = $env:WSL_UTF8
+                $env:WSL_UTF8 = '1'
+                try {
+                    $Hash.LogQueue.Enqueue(">>> Shutting down all WSL distributions and VM (wsl --shutdown)...")
+                    & wsl.exe --shutdown 2>&1 | ForEach-Object {
+                        foreach ($l in (Format-WslText $_)) { if (-not [string]::IsNullOrWhiteSpace($l)) { $Hash.LogQueue.Enqueue($l) } }
+                    }
+                    $rc = $LASTEXITCODE
+                    $Hash.LogQueue.Enqueue("$(if ($rc -eq 0) { '[+] WSL shut down successfully.' } else { "[-] wsl --shutdown exited with code $rc." })")
+                    $Hash.Result = [PSCustomObject]@{ Success = ($rc -eq 0); ExitCode = $rc }
+                } finally {
+                    $env:WSL_UTF8 = $prevUtf8
+                }
+            }
+            'UtilWslInstallDistro' {
+                $distroName = [string]$Query
+                $prevUtf8 = $env:WSL_UTF8
+                $env:WSL_UTF8 = '1'
+                try {
+                    if ([string]::IsNullOrWhiteSpace($distroName) -or $distroName -notmatch '^[a-zA-Z0-9._-]+$') {
+                        $Hash.LogQueue.Enqueue("[-] Invalid distribution name: '$distroName'")
+                        $Hash.Result = [PSCustomObject]@{ Success = $false; Distro = $distroName; RebootRequired = $false; ExitCode = -1 }
+                    } else {
+                        $Hash.LogQueue.Enqueue(">>> Installing Linux distribution '$distroName' (wsl --install -d $distroName --no-launch)...")
+                        & wsl.exe --install -d $distroName --no-launch 2>&1 | ForEach-Object {
+                            foreach ($l in (Format-WslText $_)) { if (-not [string]::IsNullOrWhiteSpace($l)) { $Hash.LogQueue.Enqueue($l) } }
+                        }
+                        $rc = $LASTEXITCODE
+                        $rebootReq = Test-DismRebootRequired -ExitCode $rc
+                        if ($rc -eq 0) {
+                            $Hash.LogQueue.Enqueue("[+] Distribution '$distroName' installed. Launch it from Start Menu or run 'wsl -d $distroName' to create your Linux user.")
+                        } elseif ($rebootReq) {
+                            $Hash.LogQueue.Enqueue("[+] Distribution '$distroName' staged. A system restart is required to complete setup.")
+                        } else {
+                            $Hash.LogQueue.Enqueue("[-] Installation of '$distroName' exited with code $rc.")
+                        }
+                        $Hash.Result = [PSCustomObject]@{
+                            Success        = ($rc -eq 0 -or $rebootReq)
+                            Distro         = $distroName
+                            RebootRequired = $rebootReq
+                            ExitCode       = $rc
+                        }
+                    }
+                } finally {
+                    $env:WSL_UTF8 = $prevUtf8
+                }
+            }
+            'UtilWslUnregisterDistro' {
+                $distroName = [string]$Query
+                $prevUtf8 = $env:WSL_UTF8
+                $env:WSL_UTF8 = '1'
+                try {
+                    if ([string]::IsNullOrWhiteSpace($distroName)) {
+                        $Hash.LogQueue.Enqueue("[-] No distribution specified.")
+                        $Hash.Result = [PSCustomObject]@{ Success = $false; Distro = $distroName; ExitCode = -1 }
+                    } else {
+                        $Hash.LogQueue.Enqueue(">>> Unregistering WSL distribution '$distroName' (wsl --unregister $distroName)...")
+                        & wsl.exe --unregister $distroName 2>&1 | ForEach-Object {
+                            foreach ($l in (Format-WslText $_)) { if (-not [string]::IsNullOrWhiteSpace($l)) { $Hash.LogQueue.Enqueue($l) } }
+                        }
+                        $rc = $LASTEXITCODE
+                        $Hash.LogQueue.Enqueue("$(if ($rc -eq 0) { "[+] Distribution '$distroName' unregistered and removed." } else { "[-] Unregister exited with code $rc." })")
+                        $Hash.Result = [PSCustomObject]@{ Success = ($rc -eq 0); Distro = $distroName; ExitCode = $rc }
+                    }
+                } finally {
+                    $env:WSL_UTF8 = $prevUtf8
+                }
+            }
+            'UtilWslDisable' {
+                $prevUtf8 = $env:WSL_UTF8
+                $env:WSL_UTF8 = '1'
+                $rebootRequired = $false
+                $hasError = $false
+                try {
+                    if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+                        $Hash.LogQueue.Enqueue(">>> [1/3] Shutting down running WSL instances...")
+                        & wsl.exe --shutdown 2>&1 | Out-Null
+                    }
+
+                    $Hash.LogQueue.Enqueue(">>> [2/3] Disabling 'Microsoft-Windows-Subsystem-Linux' feature...")
+                    & DISM.exe /Online /Disable-Feature /FeatureName:Microsoft-Windows-Subsystem-Linux /NoRestart /English 2>&1 | ForEach-Object {
+                        foreach ($l in (Format-WslText $_)) { if (-not [string]::IsNullOrWhiteSpace($l)) { $Hash.LogQueue.Enqueue($l) } }
+                    }
+                    $rc1 = $LASTEXITCODE
+                    if (Test-DismRebootRequired -ExitCode $rc1) {
+                        $rebootRequired = $true
+                        $Hash.LogQueue.Enqueue("    [OK] WSL feature disabled (reboot required).")
+                    } elseif ($rc1 -eq 0) {
+                        $Hash.LogQueue.Enqueue("    [OK] WSL feature disabled.")
+                    } else {
+                        $hasError = $true
+                        $Hash.LogQueue.Enqueue("    [ERROR] DISM exited with code $rc1 while disabling WSL.")
+                    }
+
+                    $Hash.LogQueue.Enqueue("`r`n>>> [3/3] Disabling 'VirtualMachinePlatform' feature...")
+                    & DISM.exe /Online /Disable-Feature /FeatureName:VirtualMachinePlatform /NoRestart /English 2>&1 | ForEach-Object {
+                        foreach ($l in (Format-WslText $_)) { if (-not [string]::IsNullOrWhiteSpace($l)) { $Hash.LogQueue.Enqueue($l) } }
+                    }
+                    $rc2 = $LASTEXITCODE
+                    if (Test-DismRebootRequired -ExitCode $rc2) {
+                        $rebootRequired = $true
+                        $Hash.LogQueue.Enqueue("    [OK] Virtual Machine Platform disabled (reboot required).")
+                    } elseif ($rc2 -eq 0) {
+                        $Hash.LogQueue.Enqueue("    [OK] Virtual Machine Platform disabled.")
+                    } else {
+                        $hasError = $true
+                        $Hash.LogQueue.Enqueue("    [ERROR] DISM exited with code $rc2 while disabling VirtualMachinePlatform.")
+                    }
+
+                    $Hash.Result = [PSCustomObject]@{
+                        Success        = (-not $hasError)
+                        RebootRequired = $rebootRequired
+                    }
+                } finally {
+                    $env:WSL_UTF8 = $prevUtf8
+                }
+            }
             'ScanOptimizeStates' {
                 $payload = $Query
                 $cat = $payload.Catalog
@@ -8895,7 +10155,7 @@ function Start-WingetJob($Action, $Query, $Id, $StatusMsg, $IsAdmin = $false, $C
     }
 
     # Auto-expand the log panel if we are making system changes
-    if ($Action -in @('Install', 'Uninstall', 'Update', 'UtilSystemScan', 'UtilResetWU', 'UtilRestorePoint', 'UtilLongPath', 'UtilDisableLongPath', 'UtilResetNet', 'UtilSMB', 'UtilDisableSMB', 'UtilFileSharing', 'UtilDisableFileSharing', 'UtilHibernateOn', 'UtilHibernateOff', 'UtilFastStartupOn', 'UtilFastStartupOff', 'UtilDriverUpdate', 'UtilSDIO', 'UtilWingetRepair', 'UtilStoreRepair', 'UtilDiskCleanup', 'UtilIconCache', 'UtilClearLogs', 'ApplyOptimizations', 'UtilExportODBC', 'UtilImportODBC', 'WinBackup_Run', 'WinBackup_Restore', 'WinBackup_Verify')) {
+    if ($Action -in @('Install', 'Uninstall', 'Update', 'UtilSystemScan', 'UtilResetWU', 'UtilRestorePoint', 'UtilLongPath', 'UtilDisableLongPath', 'UtilResetNet', 'UtilSMB', 'UtilDisableSMB', 'UtilFileSharing', 'UtilDisableFileSharing', 'UtilHibernateOn', 'UtilHibernateOff', 'UtilFastStartupOn', 'UtilFastStartupOff', 'UtilDriverUpdate', 'UtilSDIO', 'UtilWingetRepair', 'UtilStoreRepair', 'UtilDiskCleanup', 'UtilIconCache', 'UtilClearLogs', 'ApplyOptimizations', 'UtilExportODBC', 'UtilImportODBC', 'UtilWslSetup', 'UtilWslUpdate', 'UtilWslShutdown', 'UtilWslInstallDistro', 'UtilWslUnregisterDistro', 'UtilWslDisable', 'WinBackup_Run', 'WinBackup_Restore', 'WinBackup_Verify')) {
         $LogExpander.IsExpanded = $true
     }
 
@@ -9208,6 +10468,79 @@ $timer.Add_Tick({
                 'UtilSDIO'         { $StatusText.Text = "Snappy Driver Installer opened." }
                 'UtilExportODBC'   { $StatusText.Text = "ODBC Data Sources exported successfully." }
                 'UtilImportODBC'   { $StatusText.Text = "ODBC Data Sources imported successfully." }
+                'UtilWslStatus'    {
+                    Update-WslUiState -StatusInfo $res
+                    $StatusText.Text = "WSL2 status refreshed."
+                }
+                'UtilWslSetup'     {
+                    Update-PowerToggles
+                    Start-WingetJob -Action "UtilWslStatus" -Query $script:IsOnline -Id "" -StatusMsg "Refreshing WSL2 status..." -IsAdmin $isActualAdmin
+                    if ($res -and $res.RebootRequired) {
+                        $StatusText.Text = "WSL2 features enabled! System restart required."
+                        $script:InModalDialog = $true
+                        try {
+                            $rb = [System.Windows.MessageBox]::Show("WSL2 features have been enabled, and a system restart is required before installing Linux distributions.`n`nWould you like to restart your computer now?", "Restart Required", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Information)
+                            if ($rb -eq 'Yes') {
+                                Start-Process "shutdown.exe" -ArgumentList "/r /t 5" -WindowStyle Hidden
+                            }
+                        } finally { $script:InModalDialog = $false }
+                    } elseif ($res -and $res.Success) {
+                        $StatusText.Text = "WSL2 setup completed successfully."
+                    } else {
+                        $StatusText.Text = "WSL2 setup finished with errors (see logs)."
+                    }
+                }
+                'UtilWslUpdate'    {
+                    $StatusText.Text = if ($res -and $res.Success) { "WSL updated successfully." } else { "WSL update failed (see logs)." }
+                    Start-WingetJob -Action "UtilWslStatus" -Query $script:IsOnline -Id "" -StatusMsg "Refreshing WSL2 status..." -IsAdmin $isActualAdmin
+                }
+                'UtilWslShutdown'  {
+                    $StatusText.Text = if ($res -and $res.Success) { "All WSL distributions shut down." } else { "WSL shutdown finished with errors (see logs)." }
+                    Start-WingetJob -Action "UtilWslStatus" -Query $script:IsOnline -Id "" -StatusMsg "Refreshing WSL2 status..." -IsAdmin $isActualAdmin
+                }
+                'UtilWslInstallDistro' {
+                    Start-WingetJob -Action "UtilWslStatus" -Query $script:IsOnline -Id "" -StatusMsg "Refreshing WSL2 status..." -IsAdmin $isActualAdmin
+                    if ($res -and $res.RebootRequired) {
+                        $StatusText.Text = "Distro '$($res.Distro)' staged! System restart required."
+                        $script:InModalDialog = $true
+                        try {
+                            $rb = [System.Windows.MessageBox]::Show("Distribution '$($res.Distro)' was staged, and a system restart is required to finish setup.`n`nWould you like to restart your computer now?", "Restart Required", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Information)
+                            if ($rb -eq 'Yes') {
+                                Start-Process "shutdown.exe" -ArgumentList "/r /t 5" -WindowStyle Hidden
+                            }
+                        } finally { $script:InModalDialog = $false }
+                    } elseif ($res -and $res.Success) {
+                        $StatusText.Text = "Linux distribution '$($res.Distro)' installed."
+                        $script:InModalDialog = $true
+                        try {
+                            [System.Windows.MessageBox]::Show("'$($res.Distro)' has been installed in the background (--no-launch).`n`nLaunch it from the Start Menu or run:`n  wsl -d $($res.Distro)`nin Terminal to create your Linux username and password.", "Distribution Installed", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+                        } finally { $script:InModalDialog = $false }
+                    } else {
+                        $StatusText.Text = "Failed to install '$($res.Distro)' (see logs)."
+                    }
+                }
+                'UtilWslUnregisterDistro' {
+                    $StatusText.Text = if ($res -and $res.Success) { "Distribution '$($res.Distro)' unregistered." } else { "Failed to unregister '$($res.Distro)' (see logs)." }
+                    Start-WingetJob -Action "UtilWslStatus" -Query $script:IsOnline -Id "" -StatusMsg "Refreshing WSL2 status..." -IsAdmin $isActualAdmin
+                }
+                'UtilWslDisable'   {
+                    Update-PowerToggles
+                    Start-WingetJob -Action "UtilWslStatus" -Query $script:IsOnline -Id "" -StatusMsg "Refreshing WSL2 status..." -IsAdmin $isActualAdmin
+                    if ($res -and $res.RebootRequired) {
+                        $StatusText.Text = "WSL2 features disabled! System restart required."
+                        $script:InModalDialog = $true
+                        try {
+                            $rb = [System.Windows.MessageBox]::Show("WSL2 and Virtual Machine Platform features have been disabled. A system restart is required to complete removal.`n`nWould you like to restart your computer now?", "Restart Required", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Information)
+                            if ($rb -eq 'Yes') {
+                                Start-Process "shutdown.exe" -ArgumentList "/r /t 5" -WindowStyle Hidden
+                            }
+                        } finally { $script:InModalDialog = $false }
+                    } elseif ($res -and $res.Success) {
+                        $StatusText.Text = "WSL2 features disabled."
+                    } else {
+                        $StatusText.Text = "Disabling WSL2 features finished with errors (see logs)."
+                    }
+                }
                 'ScanOptimizeStates' {
                     if ($res -and $res.States) {
                         foreach ($k in $res.States.Keys) {
@@ -9975,6 +11308,258 @@ $UtilImportODBCBtn.Add_Click({
     }
 })
 
+# --- WSL2 Utility Event Handlers ---
+$UtilWslRefreshBtn.Add_Click({
+    $WslStatusBadge.Text = "Checking WSL2 status..."
+    $WslStatusBadge.Foreground = "#CCCCCC"
+    Start-WingetJob -Action "UtilWslStatus" -Query $script:IsOnline -Id "" -StatusMsg "Checking WSL2 status..." -IsAdmin $isActualAdmin
+})
+
+$UtilWslSetupBtn.Add_Click({
+    $msgResult = [System.Windows.MessageBox]::Show("This will enable 'Microsoft-Windows-Subsystem-Linux' and 'VirtualMachinePlatform' via DISM, update the WSL kernel (if online), and set WSL 2 as the default version.`n`nA system restart may be required if these features are being enabled for the first time. Continue?", "Setup WSL2", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+    if ($msgResult -eq 'Yes') {
+        Start-WingetJob -Action "UtilWslSetup" -Query $script:IsOnline -Id "" -StatusMsg "Setting up WSL2... Please wait." -IsAdmin $isActualAdmin
+    }
+})
+
+$UtilWslUpdateBtn.Add_Click({
+    $msgResult = [System.Windows.MessageBox]::Show("This will run 'wsl --update' to download and install the latest WSL2 kernel and subsystem updates.`n`nContinue?", "Update WSL", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+    if ($msgResult -eq 'Yes') {
+        Start-WingetJob -Action "UtilWslUpdate" -Query "" -Id "" -StatusMsg "Updating WSL..." -IsAdmin $isActualAdmin
+    }
+})
+
+$UtilWslShutdownBtn.Add_Click({
+    $msgResult = [System.Windows.MessageBox]::Show("This will immediately terminate all running WSL distributions and the WSL2 lightweight virtual machine ('wsl --shutdown').`n`nUnsaved work inside Linux terminals will be lost. Continue?", "Shutdown WSL", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
+    if ($msgResult -eq 'Yes') {
+        Start-WingetJob -Action "UtilWslShutdown" -Query "" -Id "" -StatusMsg "Shutting down WSL..." -IsAdmin $isActualAdmin
+    }
+})
+
+$UtilWslInstallDistroBtn.Add_Click({
+    $sel = $UtilWslDistroCombo.SelectedItem
+    if ($null -eq $sel -or [string]::IsNullOrWhiteSpace([string]$sel.Name)) {
+        [System.Windows.MessageBox]::Show("Please select a Linux distribution to install.", "No Distribution Selected", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+        return
+    }
+    $distro = [string]$sel.Name
+    $msgResult = [System.Windows.MessageBox]::Show("Install '$($sel.Display)' in the background (--no-launch)?`n`nOnce installed, launch it from the Start Menu or terminal ('wsl -d $distro') to set up your Linux username and password.", "Install Linux Distribution", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+    if ($msgResult -eq 'Yes') {
+        Start-WingetJob -Action "UtilWslInstallDistro" -Query $distro -Id "" -StatusMsg "Installing WSL distribution '$distro'... Please wait." -IsAdmin $isActualAdmin
+    }
+})
+
+$UtilWslUnregisterBtn.Add_Click({
+    $sel = $UtilWslInstalledCombo.SelectedItem
+    if ($null -eq $sel -or [string]::IsNullOrWhiteSpace([string]$sel.Name)) {
+        [System.Windows.MessageBox]::Show("No installed Linux distribution is selected.", "No Distribution Selected", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+        return
+    }
+    $distro = [string]$sel.Name
+    $msgResult = [System.Windows.MessageBox]::Show("WARNING: This will permanently unregister '$distro' ('wsl --unregister $distro').`n`nALL Linux files, home directories, packages, and data stored inside '$distro' will be PERMANENTLY DELETED and cannot be recovered.`n`nAre you sure you want to continue?", "Unregister Distribution (Destructive)", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
+    if ($msgResult -eq 'Yes') {
+        Start-WingetJob -Action "UtilWslUnregisterDistro" -Query $distro -Id "" -StatusMsg "Unregistering WSL distribution '$distro'..." -IsAdmin $isActualAdmin
+    }
+})
+
+$UtilWslDisableBtn.Add_Click({
+    $msgResult = [System.Windows.MessageBox]::Show("WARNING: This will shut down WSL and disable both 'Microsoft-Windows-Subsystem-Linux' and 'VirtualMachinePlatform' Windows optional features via DISM.`n`nNote: Other tools that rely on Virtual Machine Platform (such as Docker Desktop WSL2 backend or Windows Subsystem for Android) will stop working until re-enabled. Existing distro files remain unregistered/inaccessible until WSL is re-enabled.`n`nA system restart will be required. Continue?", "Disable WSL2 Features", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
+    if ($msgResult -eq 'Yes') {
+        Start-WingetJob -Action "UtilWslDisable" -Query "" -Id "" -StatusMsg "Disabling WSL2 features... Please wait." -IsAdmin $isActualAdmin
+    }
+})
+
+function Show-WslConfigDialog {
+    $cfgPath = Get-WslConfigPath
+    $hw = Get-WslHostHardwareInfo
+    $state = [PSCustomObject]@{
+        Config      = Read-WslConfigFile -Path $cfgPath
+        Saved       = $false
+        RestartWsl  = $false
+        BackupPath  = $null
+        SyncingUi   = $false
+    }
+
+    [xml]$dlgXml = Get-WslConfigDialogXaml
+    $dlgReader = New-Object System.Xml.XmlNodeReader $dlgXml
+    $dlg = [Windows.Markup.XamlReader]::Load($dlgReader)
+    $dlg.Owner = $Window
+
+    $pathText      = $dlg.FindName('WslCfgPathText')
+    $hostText      = $dlg.FindName('WslCfgHostText')
+    $btnLight      = $dlg.FindName('WslCfgPresetLightBtn')
+    $btnBalanced   = $dlg.FindName('WslCfgPresetBalancedBtn')
+    $btnHeavy      = $dlg.FindName('WslCfgPresetHeavyBtn')
+    $btnDefaults   = $dlg.FindName('WslCfgPresetDefaultsBtn')
+    $memBox        = $dlg.FindName('WslCfgMemoryBox')
+    $procBox       = $dlg.FindName('WslCfgProcessorsBox')
+    $swapBox       = $dlg.FindName('WslCfgSwapBox')
+    $localhostCmb  = $dlg.FindName('WslCfgLocalhostCombo')
+    $nestedCmb     = $dlg.FindName('WslCfgNestedVirtCombo')
+    $guiCmb        = $dlg.FindName('WslCfgGuiAppsCombo')
+    $netModeCmb    = $dlg.FindName('WslCfgNetModeCombo')
+    $dnsCmb        = $dlg.FindName('WslCfgDnsTunnelCombo')
+    $fwCmb         = $dlg.FindName('WslCfgFirewallCombo')
+    $proxyCmb      = $dlg.FindName('WslCfgAutoProxyCombo')
+    $reclaimCmb    = $dlg.FindName('WslCfgReclaimCombo')
+    $sparseCmb     = $dlg.FindName('WslCfgSparseVhdCombo')
+    $loopbackCmb   = $dlg.FindName('WslCfgHostLoopbackCombo')
+    $previewBox    = $dlg.FindName('WslCfgPreviewBox')
+    $valText       = $dlg.FindName('WslCfgValidationText')
+    $btnCancel     = $dlg.FindName('WslCfgCancelBtn')
+    $btnSave       = $dlg.FindName('WslCfgSaveBtn')
+    $btnSaveRest   = $dlg.FindName('WslCfgSaveRestartBtn')
+
+    $pathText.Text = "File: $cfgPath$(if (-not $state.Config.Exists) { ' (new file)' })"
+    $hostText.Text = "Host: $($hw.TotalRamGB) GB RAM  |  $($hw.LogicalCpus) Logical CPUs"
+
+    $setComboByTag = {
+        param($Combo, [string]$TagValue)
+        $target = if ($null -ne $TagValue) { $TagValue.Trim().ToLowerInvariant() } else { '' }
+        for ($i = 0; $i -lt $Combo.Items.Count; $i++) {
+            $itemTag = [string]$Combo.Items[$i].Tag
+            if ($itemTag.ToLowerInvariant() -eq $target) {
+                $Combo.SelectedIndex = $i
+                return
+            }
+        }
+        $Combo.SelectedIndex = 0
+    }
+
+    $getComboTag = {
+        param($Combo)
+        if ($null -eq $Combo.SelectedItem) { return '' }
+        return [string]$Combo.SelectedItem.Tag
+    }
+
+    $readFormToConfig = {
+        $c = $state.Config
+        $c.Memory               = $memBox.Text.Trim()
+        $c.Processors           = $procBox.Text.Trim()
+        $c.Swap                 = $swapBox.Text.Trim()
+        $c.LocalhostForwarding  = & $getComboTag $localhostCmb
+        $c.NestedVirtualization = & $getComboTag $nestedCmb
+        $c.GuiApplications      = & $getComboTag $guiCmb
+        $c.NetworkingMode       = & $getComboTag $netModeCmb
+        $c.DnsTunneling         = & $getComboTag $dnsCmb
+        $c.Firewall             = & $getComboTag $fwCmb
+        $c.AutoProxy            = & $getComboTag $proxyCmb
+        $c.AutoMemoryReclaim    = & $getComboTag $reclaimCmb
+        $c.SparseVhd            = & $getComboTag $sparseCmb
+        $c.HostAddressLoopback  = & $getComboTag $loopbackCmb
+        return $c
+    }
+
+    $refreshPreview = {
+        if ($state.SyncingUi) { return }
+        $c = & $readFormToConfig
+        $v = Test-WslConfigValues -Config $c
+        if ($v.IsValid) {
+            $valText.Visibility = 'Collapsed'
+            $valText.Text = ''
+        } else {
+            $valText.Text = $v.Errors -join "`n"
+            $valText.Visibility = 'Visible'
+        }
+        $ini = ConvertTo-WslConfigIni -Config $c
+        $previewBox.Text = if ([string]::IsNullOrWhiteSpace($ini)) { "# (Empty - WSL2 will use all built-in Windows defaults)" } else { $ini }
+    }
+
+    $loadConfigToForm = {
+        param($Cfg)
+        $state.SyncingUi = $true
+        try {
+            $state.Config = $Cfg
+            $memBox.Text  = [string]$Cfg.Memory
+            $procBox.Text = [string]$Cfg.Processors
+            $swapBox.Text = [string]$Cfg.Swap
+            & $setComboByTag $localhostCmb $Cfg.LocalhostForwarding
+            & $setComboByTag $nestedCmb    $Cfg.NestedVirtualization
+            & $setComboByTag $guiCmb       $Cfg.GuiApplications
+            & $setComboByTag $netModeCmb   $Cfg.NetworkingMode
+            & $setComboByTag $dnsCmb       $Cfg.DnsTunneling
+            & $setComboByTag $fwCmb        $Cfg.Firewall
+            & $setComboByTag $proxyCmb     $Cfg.AutoProxy
+            & $setComboByTag $reclaimCmb   $Cfg.AutoMemoryReclaim
+            & $setComboByTag $sparseCmb    $Cfg.SparseVhd
+            & $setComboByTag $loopbackCmb  $Cfg.HostAddressLoopback
+        } finally {
+            $state.SyncingUi = $false
+        }
+        & $refreshPreview
+    }
+
+    foreach ($tb in @($memBox, $procBox, $swapBox)) { $tb.Add_TextChanged($refreshPreview) }
+    foreach ($cb in @($localhostCmb, $nestedCmb, $guiCmb, $netModeCmb, $dnsCmb, $fwCmb, $proxyCmb, $reclaimCmb, $sparseCmb, $loopbackCmb)) {
+        $cb.Add_SelectionChanged($refreshPreview)
+    }
+
+    $btnLight.Add_Click({
+        $p = Get-WslConfigPreset -Preset 'Light' -TotalRamGB $hw.TotalRamGB -LogicalCpus $hw.LogicalCpus -BaseConfig $state.Config
+        & $loadConfigToForm $p
+    })
+    $btnBalanced.Add_Click({
+        $p = Get-WslConfigPreset -Preset 'Balanced' -TotalRamGB $hw.TotalRamGB -LogicalCpus $hw.LogicalCpus -BaseConfig $state.Config
+        & $loadConfigToForm $p
+    })
+    $btnHeavy.Add_Click({
+        $p = Get-WslConfigPreset -Preset 'Heavy' -TotalRamGB $hw.TotalRamGB -LogicalCpus $hw.LogicalCpus -BaseConfig $state.Config
+        & $loadConfigToForm $p
+    })
+    $btnDefaults.Add_Click({
+        $p = Get-WslConfigPreset -Preset 'Defaults' -TotalRamGB $hw.TotalRamGB -LogicalCpus $hw.LogicalCpus -BaseConfig $state.Config
+        & $loadConfigToForm $p
+    })
+
+    $doSave = {
+        param([bool]$ShouldRestart)
+        $c = & $readFormToConfig
+        $v = Test-WslConfigValues -Config $c
+        if (-not $v.IsValid) {
+            $valText.Text = $v.Errors -join "`n"
+            $valText.Visibility = 'Visible'
+            return
+        }
+        try {
+            $res = Save-WslConfigFile -Config $c -Path $cfgPath -CreateBackup
+            $state.Saved = $true
+            $state.RestartWsl = $ShouldRestart
+            $state.BackupPath = $res.BackupPath
+            $dlg.DialogResult = $true
+            $dlg.Close()
+        } catch {
+            [System.Windows.MessageBox]::Show("Failed to save .wslconfig:`n`n$($_.Exception.Message)", "Save Error", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error) | Out-Null
+        }
+    }
+
+    $btnCancel.Add_Click({ $dlg.DialogResult = $false; $dlg.Close() })
+    $btnSave.Add_Click({ & $doSave $false })
+    $btnSaveRest.Add_Click({ & $doSave $true })
+
+    & $loadConfigToForm $state.Config
+
+    $script:InModalDialog = $true
+    try {
+        $dlg.ShowDialog() | Out-Null
+    } finally {
+        $script:InModalDialog = $false
+    }
+
+    if ($state.Saved) {
+        $bakNote = if ($state.BackupPath) { " (backup saved to .wslconfig.bak)" } else { "" }
+        if ($state.RestartWsl) {
+            $StatusText.Text = "Saved .wslconfig$bakNote. Restarting WSL..."
+            Start-WingetJob -Action "UtilWslShutdown" -Query "" -Id "" -StatusMsg "Restarting WSL (wsl --shutdown) to apply .wslconfig..." -IsAdmin $isActualAdmin
+        } else {
+            $StatusText.Text = "Saved .wslconfig$bakNote. Run 'Shutdown WSL' to apply changes."
+        }
+    }
+}
+
+$UtilWslConfigBtn.Add_Click({
+    Show-WslConfigDialog
+})
+
 #endregion
 
 #region Window Lifecycle & Cleanup
@@ -10068,6 +11653,12 @@ function Set-OfflineMode {
         $UtilSDIOBtn.IsEnabled = $true -and $isActualAdmin
 
         $UtilWingetRepairBtn.Content = "Repair Winget Sources"
+
+        $UtilWslUpdateBtn.Content = "Update WSL"
+        $UtilWslUpdateBtn.IsEnabled = $true -and $isActualAdmin
+
+        $UtilWslInstallDistroBtn.Content = "Install Distro"
+        $UtilWslInstallDistroBtn.IsEnabled = $true -and $isActualAdmin
     } else {
         $NetworkStatusText.Text = "Offline Mode"
         $NetworkStatusText.Foreground = "#FF6B6B"
@@ -10108,6 +11699,12 @@ function Set-OfflineMode {
 
         $UtilWingetRepairBtn.Content = "Repair Winget Sources (Offline)"
         $UtilWingetRepairBtn.IsEnabled = $false
+
+        $UtilWslUpdateBtn.Content = "Update WSL (Offline)"
+        $UtilWslUpdateBtn.IsEnabled = $false
+
+        $UtilWslInstallDistroBtn.Content = "Install Distro (Offline)"
+        $UtilWslInstallDistroBtn.IsEnabled = $false
     }
 }
 
@@ -11395,6 +12992,9 @@ $MainTabs.Add_SelectionChanged({
     } elseif ($hdr -eq 'Utilities' -and -not $script:UtilitiesTabInitialized) {
         $script:UtilitiesTabInitialized = $true
         Update-PowerToggles
+        $WslStatusBadge.Text = "Checking WSL2 status..."
+        $WslStatusBadge.Foreground = "#CCCCCC"
+        Start-WingetJob -Action "UtilWslStatus" -Query $script:IsOnline -Id "" -StatusMsg "Checking WSL2 status..." -IsAdmin $isActualAdmin
     } elseif ($sel.Name -eq 'BackupRestoreTab' -and -not $script:BackupTabInitialized) {
         $script:BackupTabInitialized = $true
         Populate-BackupItemsUi
