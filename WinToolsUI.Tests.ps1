@@ -328,9 +328,12 @@ Assert-Test "ConvertFrom-WslListVerbose parses default, state, version, and null
         "  LegacyBox              Stopped         1"
     )
     $parsed = ConvertFrom-WslListVerbose -RawLines $raw
-    $empty  = ConvertFrom-WslListVerbose -RawLines @("Windows Subsystem for Linux has no installed distributions.")
+    $wrapped = @(ConvertFrom-WslListVerbose -RawLines $raw)
+    $empty  = @(ConvertFrom-WslListVerbose -RawLines @("Windows Subsystem for Linux has no installed distributions."))
     return (
         $parsed.Count -eq 3 -and
+        $wrapped.Count -eq 3 -and
+        $wrapped[1].Name -eq 'Debian' -and
         $parsed[0].Name -eq 'Ubuntu-24.04' -and $parsed[0].State -eq 'Running' -and $parsed[0].Version -eq 2 -and $parsed[0].IsDefault -eq $true -and
         $parsed[1].Name -eq 'Debian' -and $parsed[1].State -eq 'Stopped' -and $parsed[1].Version -eq 2 -and $parsed[1].IsDefault -eq $false -and
         $parsed[2].Name -eq 'LegacyBox' -and $parsed[2].Version -eq 1 -and
@@ -349,8 +352,11 @@ Assert-Test "ConvertFrom-WslListOnline parses online distribution catalog" {
         "kali-linux                      Kali Linux Rolling"
     )
     $parsed = ConvertFrom-WslListOnline -RawLines $raw
+    $wrapped = @(ConvertFrom-WslListOnline -RawLines $raw)
     return (
         $parsed.Count -eq 3 -and
+        $wrapped.Count -eq 3 -and
+        $wrapped[2].Name -eq 'kali-linux' -and
         $parsed[0].Name -eq 'Ubuntu' -and $parsed[0].FriendlyName -eq 'Ubuntu' -and
         $parsed[1].Name -eq 'Debian' -and $parsed[1].FriendlyName -eq 'Debian GNU/Linux' -and
         $parsed[2].Name -eq 'kali-linux' -and $parsed[2].FriendlyName -eq 'Kali Linux Rolling'
@@ -393,12 +399,17 @@ Assert-Test "WSL2 job conflict groups isolate read-only status from mutating act
 }
 
 Assert-Test "ConvertFrom-CbsPackageState & ConvertFrom-WmiFeatureInstallState map states accurately" {
-    (ConvertFrom-CbsPackageState @(64, 112)) -eq 'Enabled' -and
-    (ConvertFrom-CbsPackageState @(64, 80))  -eq 'Enable Pending' -and
-    (ConvertFrom-CbsPackageState @(96, 112)) -eq 'Disable Pending' -and
-    (ConvertFrom-CbsPackageState @(64, 0))   -eq 'Disabled' -and
-    (ConvertFrom-WmiFeatureInstallState 1)   -eq 'Enabled' -and
-    (ConvertFrom-WmiFeatureInstallState 2)   -eq 'Disabled'
+    (ConvertFrom-CbsPackageState @(64, 112))     -eq 'Enabled' -and
+    (ConvertFrom-CbsPackageState @(64, 80, 112)) -eq 'Enabled' -and
+    (ConvertFrom-CbsPackageState @(64, 128))     -eq 'Enabled' -and
+    (ConvertFrom-CbsPackageState @(64, 96))      -eq 'Enable Pending' -and
+    (ConvertFrom-CbsPackageState @(64, 101))     -eq 'Enable Pending' -and
+    (ConvertFrom-CbsPackageState @(5, 112))      -eq 'Disable Pending' -and
+    (ConvertFrom-CbsPackageState @(69, 112))     -eq 'Disable Pending' -and
+    (ConvertFrom-CbsPackageState @(64, 80))      -eq 'Disabled' -and
+    (ConvertFrom-CbsPackageState @(64, 0))       -eq 'Disabled' -and
+    (ConvertFrom-WmiFeatureInstallState 1)       -eq 'Enabled' -and
+    (ConvertFrom-WmiFeatureInstallState 2)       -eq 'Disabled'
 }
 
 Assert-Test "Get-WslFeatureStatesFast completes in <1500 ms without calling DISM" {

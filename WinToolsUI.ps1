@@ -710,7 +710,7 @@ function ConvertFrom-WslListVerbose {
     param($RawLines)
     $distros = [System.Collections.Generic.List[psobject]]::new()
     $lines = Format-WslText -RawInput $RawLines
-    if ($lines.Count -eq 0) { return ,@() }
+    if ($lines.Count -eq 0) { return @() }
 
     $headerFound = $false
     foreach ($line in $lines) {
@@ -745,14 +745,14 @@ function ConvertFrom-WslListVerbose {
             })
         }
     }
-    return ,@($distros)
+    return @($distros)
 }
 
 function ConvertFrom-WslListOnline {
     param($RawLines)
     $distros = [System.Collections.Generic.List[psobject]]::new()
     $lines = Format-WslText -RawInput $RawLines
-    if ($lines.Count -eq 0) { return ,@() }
+    if ($lines.Count -eq 0) { return @() }
 
     $headerFound = $false
     foreach ($line in $lines) {
@@ -776,7 +776,7 @@ function ConvertFrom-WslListOnline {
             }
         }
     }
-    return ,@($distros)
+    return @($distros)
 }
 
 function ConvertFrom-WslStatusOutput {
@@ -835,11 +835,16 @@ function ConvertFrom-WmiFeatureInstallState {
 function ConvertFrom-CbsPackageState {
     param([int[]]$States)
     if ($null -eq $States -or $States.Count -eq 0) { return 'Unknown' }
-    # CBS CurrentState: 112=Installed, 80=InstallPending, 96=UninstallPending, 64=Staged, 0=Absent
-    if ($States -contains 80)  { return 'Enable Pending' }
-    if ($States -contains 96)  { return 'Disable Pending' }
-    if ($States -contains 112) { return 'Enabled' }
-    if (($States -contains 64) -or ($States -contains 0)) { return 'Disabled' }
+    # CBS CurrentState values:
+    #   0x80 (128)=Permanent, 0x70 (112)=Installed,
+    #   0x65 (101)=PartiallyInstalled/InstallRequested, 0x60 (96)=InstallPending,
+    #   0x50 (80)=Superseded (replaced by newer update, NOT pending),
+    #   0x45 (69)=StagePending/DisablePending, 0x40 (64)=Staged,
+    #   0x05 (5)=UninstallPending, 0x00 (0)=Absent
+    if (($States -contains 96) -or ($States -contains 101))  { return 'Enable Pending' }
+    if (($States -contains 5) -or ($States -contains 69))    { return 'Disable Pending' }
+    if (($States -contains 112) -or ($States -contains 128)) { return 'Enabled' }
+    if (($States -contains 64) -or ($States -contains 80) -or ($States -contains 0)) { return 'Disabled' }
     return 'Unknown'
 }
 
