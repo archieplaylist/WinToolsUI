@@ -307,20 +307,888 @@ function Test-OdbcRegFile {
     }
 }
 
+function Test-SafeInstallLocation {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $clean = $Path.Trim().Trim('"').TrimEnd('\')
+    if ($clean.Length -lt 6) { return $false }
+    if ($clean -notmatch '^[a-zA-Z]:\\') { return $false }
+    if ($clean -match '(\.\.|[*?"<>|])') { return $false }
+
+    $blocked = @(
+        $env:SystemRoot,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramData,
+        $env:USERPROFILE,
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        $env:PUBLIC,
+        $env:TEMP,
+        $env:TMP
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim().TrimEnd('\').ToLowerInvariant() }
+
+    $lower = $clean.ToLowerInvariant()
+    if ($lower -in $blocked) { return $false }
+
+    # Block Windows system subdirectories and root user/program directories
+    if ($lower -match '^[a-z]:\\(windows|users|program files|program files \(x86\)|programdata|perflogs|recovery|system volume information|\$recycle\.bin)$') {
+        return $false
+    }
+    if ($lower -match '^[a-z]:\\windows\\') { return $false }
+
+    # Must have at least 2 path segments below drive root (e.g. C:\Program Files\MyApp or C:\Tools\MyApp)
+    $segments = @($clean.Split('\') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($segments.Count -lt 3) { return $false }
+
+    # Reject generic shared vendor containers directly under Program Files / AppData
+    $leaf = $segments[$segments.Count - 1].ToLowerInvariant()
+    $unsafeLeaves = @(
+        'common files','windowsapps','windows nt','internet explorer','windows defender',
+        'microsoft','windows','system32','syswow64','packages','temp','local','roaming','locallow'
+    )
+    if ($leaf -in $unsafeLeaves) { return $false }
+
+    return $true
+}
+
+function Get-RegistryUninstallEntries {
+    param(
+        [string[]]$RegistryPaths = @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        )
+    )
+
+    $entries = [System.Collections.Generic.List[psobject]]::new()
+    foreach ($regPath in @($RegistryPaths)) {
+        if ([string]::IsNullOrWhiteSpace($regPath)) { continue }
+        $items = @(Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue)
+        foreach ($item in $items) {
+            if ($null -eq $item) { continue }
+            $dispName = if ($item.PSObject.Properties['DisplayName']) { [string]$item.DisplayName } else { '' }
+            if ([string]::IsNullOrWhiteSpace($dispName)) { continue }
+
+            # Skip OS/internal system components and Windows updates
+            if ($item.PSObject.Properties['SystemComponent'] -and $item.SystemComponent -eq 1) { continue }
+            if ($item.PSObject.Properties['ReleaseType'] -and ([string]$item.ReleaseType) -in @('Security Update', 'Update Rollup', 'Hotfix')) { continue }
+            if ($item.PSObject.Properties['ParentKeyName'] -and -not [string]::IsNullOrWhiteSpace([string]$item.ParentKeyName)) { continue }
+
+            $uStr = if ($item.PSObject.Properties['UninstallString']) { [string]$item.UninstallString } else { '' }
+            $qStr = if ($item.PSObject.Properties['QuietUninstallString']) { [string]$item.QuietUninstallString } else { '' }
+            $keyName = if ($item.PSObject.Properties['PSChildName']) { [string]$item.PSChildName } else { '' }
+            $psPath = if ($item.PSObject.Properties['PSPath']) { ([string]$item.PSPath) -replace '^Microsoft\.PowerShell\.Core\\Registry::', '' } else { '' }
+            $normRegPath = if (-not [string]::IsNullOrWhiteSpace($psPath)) {
+                $p = $psPath -replace '^HKEY_LOCAL_MACHINE\\', 'HKLM:\' -replace '^HKEY_CURRENT_USER\\', 'HKCU:\'
+                $p
+            } else { '' }
+
+            $instLoc = if ($item.PSObject.Properties['InstallLocation']) { ([string]$item.InstallLocation).Trim().Trim('"').TrimEnd('\') } else { '' }
+            $pub     = if ($item.PSObject.Properties['Publisher']) { ([string]$item.Publisher).Trim() } else { '' }
+            $ver     = if ($item.PSObject.Properties['DisplayVersion']) { ([string]$item.DisplayVersion).Trim() } else { '' }
+            $isMsi   = ($item.PSObject.Properties['WindowsInstaller'] -and $item.WindowsInstaller -eq 1)
+            $sizeKb  = if ($item.PSObject.Properties['EstimatedSize'] -and $item.EstimatedSize -is [ValueType]) { [int64]$item.EstimatedSize } else { 0 }
+
+            $productCode = $null
+            if ($keyName -match '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$') {
+                $productCode = $keyName.ToUpperInvariant()
+            } elseif ($uStr -match '(?i)msiexec(?:\.exe)?\s+[^\r\n]*(\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\})') {
+                $productCode = $matches[1].ToUpperInvariant()
+                $isMsi = $true
+            } elseif ($qStr -match '(?i)msiexec(?:\.exe)?\s+[^\r\n]*(\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\})') {
+                $productCode = $matches[1].ToUpperInvariant()
+                $isMsi = $true
+            }
+
+            # Fallback InstallLocation derivation from UninstallString when InstallLocation is empty
+            if ([string]::IsNullOrWhiteSpace($instLoc) -and -not $isMsi -and -not [string]::IsNullOrWhiteSpace($uStr)) {
+                $parsedU = Split-CommandLine -CommandLine $uStr
+                if ($parsedU -and -not [string]::IsNullOrWhiteSpace($parsedU.FilePath)) {
+                    $candidateDir = Split-Path -Path $parsedU.FilePath -Parent -ErrorAction SilentlyContinue
+                    if (Test-SafeInstallLocation -Path $candidateDir) {
+                        $instLoc = $candidateDir
+                    }
+                }
+            }
+
+            $entries.Add([PSCustomObject]@{
+                Name                 = $dispName.Trim()
+                KeyName              = $keyName
+                RegistryKeyPath      = $normRegPath
+                Version              = if ([string]::IsNullOrWhiteSpace($ver)) { 'Unknown' } else { $ver }
+                Publisher            = $pub
+                InstallLocation      = $instLoc
+                UninstallString      = $uStr.Trim()
+                QuietUninstallString = $qStr.Trim()
+                WindowsInstaller     = $isMsi
+                ProductCode          = $productCode
+                EstimatedSizeKB      = $sizeKb
+            })
+        }
+    }
+    return @($entries)
+}
+
+function Merge-InstalledAppsWithRegistry {
+    param(
+        [object[]]$Apps = @(),
+        [object[]]$RegistryEntries = @()
+    )
+
+    $byKeyName = @{}
+    $byNormName = @{}
+    foreach ($re in @($RegistryEntries)) {
+        if ($null -eq $re) { continue }
+        if (-not [string]::IsNullOrWhiteSpace($re.KeyName)) {
+            $kn = $re.KeyName.ToLowerInvariant()
+            if (-not $byKeyName.ContainsKey($kn)) { $byKeyName[$kn] = $re }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($re.Name)) {
+            $nn = ($re.Name.Trim().ToLowerInvariant() -replace '\s+', ' ')
+            if (-not $byNormName.ContainsKey($nn)) { $byNormName[$nn] = $re }
+        }
+    }
+
+    $matchedRegPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $matchedNames    = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $result          = [System.Collections.Generic.List[psobject]]::new()
+
+    foreach ($app in @($Apps)) {
+        if ($null -eq $app) { continue }
+        $match = $null
+
+        $appIdStr = if ($app.PSObject.Properties['Id']) { [string]$app.Id } else { '' }
+        $appNameStr = if ($app.PSObject.Properties['Name']) { [string]$app.Name } else { '' }
+
+        # 1. Match ARP\<Scope>\<Arch>\<KeyName> or direct GUID/KeyName
+        if ($appIdStr -match '^ARP\\[^\\]+\\[^\\]+\\(.+)$') {
+            $arpKey = $matches[1].ToLowerInvariant()
+            if ($byKeyName.ContainsKey($arpKey)) { $match = $byKeyName[$arpKey] }
+        } elseif ($byKeyName.ContainsKey($appIdStr.ToLowerInvariant())) {
+            $match = $byKeyName[$appIdStr.ToLowerInvariant()]
+        }
+
+        # 2. Match by normalized exact DisplayName
+        if ($null -eq $match -and -not [string]::IsNullOrWhiteSpace($appNameStr)) {
+            $normApp = ($appNameStr.Trim().ToLowerInvariant() -replace '\s+', ' ')
+            if ($byNormName.ContainsKey($normApp)) {
+                $match = $byNormName[$normApp]
+            } else {
+                # 3. Try stripping trailing version number from app name (e.g. "7-Zip 24.05 (x64)")
+                $stripped = ($normApp -replace '\s+v?\d+(\.\d+)+.*$', '').Trim()
+                if ($stripped.Length -ge 4 -and $byNormName.ContainsKey($stripped)) {
+                    $match = $byNormName[$stripped]
+                }
+            }
+        }
+
+        # Ensure metadata properties exist on every app object
+        $metaProps = @{
+            Publisher            = if ($match) { $match.Publisher } else { '' }
+            InstallLocation      = if ($match) { $match.InstallLocation } else { '' }
+            RegistryKeyPath      = if ($match) { $match.RegistryKeyPath } else { '' }
+            QuietUninstallString = if ($match) { $match.QuietUninstallString } else { '' }
+            ProductCode          = if ($match) { $match.ProductCode } else { $null }
+            WindowsInstaller     = if ($match) { [bool]$match.WindowsInstaller } else { $false }
+        }
+        foreach ($k in $metaProps.Keys) {
+            if ($app.PSObject.Properties[$k]) {
+                if ([string]::IsNullOrWhiteSpace([string]$app.$k) -and $null -ne $metaProps[$k]) {
+                    $app.$k = $metaProps[$k]
+                }
+            } else {
+                $app | Add-Member -MemberType NoteProperty -Name $k -Value $metaProps[$k] -Force
+            }
+        }
+
+        if ($match) {
+            if ([string]::IsNullOrWhiteSpace([string]$app.UninstallCommand)) {
+                $app.UninstallCommand = if (-not [string]::IsNullOrWhiteSpace($match.UninstallString)) { $match.UninstallString } else { $match.QuietUninstallString }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($match.RegistryKeyPath)) {
+                [void]$matchedRegPaths.Add($match.RegistryKeyPath)
+            }
+            if (-not [string]::IsNullOrWhiteSpace($match.Name)) {
+                [void]$matchedNames.Add(($match.Name.Trim().ToLowerInvariant() -replace '\s+', ' '))
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($appNameStr)) {
+            [void]$matchedNames.Add(($appNameStr.Trim().ToLowerInvariant() -replace '\s+', ' '))
+        }
+
+        $result.Add($app)
+    }
+
+    # Add unmatched Registry-only apps (that have an uninstall command)
+    $addedNativeNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($re in @($RegistryEntries)) {
+        if ($null -eq $re) { continue }
+        $hasCmd = (-not [string]::IsNullOrWhiteSpace($re.UninstallString)) -or (-not [string]::IsNullOrWhiteSpace($re.QuietUninstallString))
+        if (-not $hasCmd) { continue }
+        if (-not [string]::IsNullOrWhiteSpace($re.RegistryKeyPath) -and $matchedRegPaths.Contains($re.RegistryKeyPath)) { continue }
+
+        $normReName = ($re.Name.Trim().ToLowerInvariant() -replace '\s+', ' ')
+        if ($matchedNames.Contains($normReName)) { continue }
+        if (-not $addedNativeNames.Add($normReName)) { continue }
+
+        $result.Add([PSCustomObject]@{
+            Name                 = $re.Name
+            Id                   = if (-not [string]::IsNullOrWhiteSpace($re.KeyName)) { $re.KeyName } else { $re.Name }
+            Version              = $re.Version
+            Extra                = ""
+            Source               = "Registry (Native)"
+            HasUpdate            = $false
+            Manager              = "Native"
+            UninstallCommand     = if (-not [string]::IsNullOrWhiteSpace($re.UninstallString)) { $re.UninstallString } else { $re.QuietUninstallString }
+            QuietUninstallString = $re.QuietUninstallString
+            Publisher            = $re.Publisher
+            InstallLocation      = $re.InstallLocation
+            RegistryKeyPath      = $re.RegistryKeyPath
+            ProductCode          = $re.ProductCode
+            WindowsInstaller     = [bool]$re.WindowsInstaller
+            IsSelected           = $false
+            IsHeldLocal          = $false
+            IsPinnedNative       = $false
+            IsHeld               = $false
+            HoldStatus           = ""
+        })
+    }
+
+    return @($result)
+}
+
+function Get-UninstallExitCodeInfo {
+    param([int]$ExitCode)
+    switch ($ExitCode) {
+        0 {
+            return [PSCustomObject]@{ ExitCode = 0; Success = $true; RebootRequired = $false; Status = 'Succeeded'; Message = 'Completed successfully (exit code 0).' }
+        }
+        3010 {
+            return [PSCustomObject]@{ ExitCode = 3010; Success = $true; RebootRequired = $true; Status = 'Reboot Required'; Message = 'Uninstalled successfully; system restart required (exit code 3010).' }
+        }
+        1641 {
+            return [PSCustomObject]@{ ExitCode = 1641; Success = $true; RebootRequired = $true; Status = 'Reboot Required'; Message = 'Uninstalled successfully; installer initiated restart (exit code 1641).' }
+        }
+        1605 {
+            return [PSCustomObject]@{ ExitCode = 1605; Success = $true; RebootRequired = $false; Status = 'Already Removed'; Message = 'Product is already uninstalled (exit code 1605).' }
+        }
+        1602 {
+            return [PSCustomObject]@{ ExitCode = 1602; Success = $false; RebootRequired = $false; Status = 'Cancelled'; Message = 'Uninstallation cancelled by user (exit code 1602).' }
+        }
+        1223 {
+            return [PSCustomObject]@{ ExitCode = 1223; Success = $false; RebootRequired = $false; Status = 'Cancelled'; Message = 'Uninstallation cancelled by user / UAC (exit code 1223).' }
+        }
+        default {
+            return [PSCustomObject]@{ ExitCode = $ExitCode; Success = $false; RebootRequired = $false; Status = 'Failed'; Message = "Uninstaller exited with code $ExitCode." }
+        }
+    }
+}
+
+function Get-MsiUninstallArguments {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ProductCode,
+        [switch]$Interactive
+    )
+    $cleanCode = $ProductCode.Trim()
+    if ($Interactive) {
+        return "/x $cleanCode /qb /norestart"
+    }
+    return "/x $cleanCode /qn /norestart"
+}
+
+function Build-UninstallPlan {
+    param(
+        [Parameter(Mandatory = $true)]
+        [psobject]$App,
+        [ValidateSet('Silent', 'Interactive', 'Force')]
+        [string]$Mode = 'Silent'
+    )
+
+    $steps = [System.Collections.Generic.List[psobject]]::new()
+    $id      = if ($App.PSObject.Properties['Id']) { [string]$App.Id } else { '' }
+    $mgr     = if ($App.PSObject.Properties['Manager'] -and -not [string]::IsNullOrWhiteSpace([string]$App.Manager)) { [string]$App.Manager } else { 'Winget' }
+    $src     = if ($App.PSObject.Properties['Source']) { [string]$App.Source } else { '' }
+    $uCmd    = if ($App.PSObject.Properties['UninstallCommand']) { [string]$App.UninstallCommand } else { '' }
+    $qCmd    = if ($App.PSObject.Properties['QuietUninstallString']) { [string]$App.QuietUninstallString } else { '' }
+    $msiCode = if ($App.PSObject.Properties['ProductCode']) { [string]$App.ProductCode } else { '' }
+    $isStore = ($src -eq 'msstore') -or ($mgr -eq 'NativeAppx') -or ($id -match '_[a-zA-Z0-9]{13}$') -or ($id -match '^MSIX\\')
+
+    if ($Mode -eq 'Force') {
+        $steps.Add([PSCustomObject]@{
+            Method        = 'ForceRemove'
+            Command       = $null
+            Arguments     = $null
+            IsInteractive = $false
+            Description   = 'Force-remove broken uninstall registry entry and scan leftovers'
+        })
+        return @($steps)
+    }
+
+    if ($mgr -eq 'NativeAppx') {
+        $steps.Add([PSCustomObject]@{
+            Method        = 'NativeAppx'
+            Command       = $id
+            Arguments     = $null
+            IsInteractive = $false
+            Description   = 'Remove Windows Store / Appx package natively'
+        })
+        return @($steps)
+    }
+
+    if ($mgr -eq 'Chocolatey') {
+        $steps.Add([PSCustomObject]@{
+            Method        = 'Choco'
+            Command       = 'choco'
+            Arguments     = @('uninstall', $id, '-y')
+            IsInteractive = $false
+            Description   = "Chocolatey uninstall ($id)"
+        })
+        if (-not [string]::IsNullOrWhiteSpace($msiCode)) {
+            $steps.Add([PSCustomObject]@{
+                Method        = if ($Mode -eq 'Interactive') { 'MsiInteractive' } else { 'MsiSilent' }
+                Command       = 'msiexec.exe'
+                Arguments     = (Get-MsiUninstallArguments -ProductCode $msiCode -Interactive:($Mode -eq 'Interactive'))
+                IsInteractive = ($Mode -eq 'Interactive')
+                Description   = "Fallback MSI uninstall ($msiCode)"
+            })
+        }
+        if ($Mode -eq 'Silent' -and -not [string]::IsNullOrWhiteSpace($qCmd)) {
+            $steps.Add([PSCustomObject]@{
+                Method        = 'NativeQuiet'
+                Command       = $qCmd
+                Arguments     = $null
+                IsInteractive = $false
+                Description   = 'Fallback native QuietUninstallString'
+            })
+        }
+        if (-not [string]::IsNullOrWhiteSpace($uCmd) -and $uCmd -ne $qCmd) {
+            $steps.Add([PSCustomObject]@{
+                Method        = 'NativeInteractive'
+                Command       = $uCmd
+                Arguments     = $null
+                IsInteractive = $true
+                Description   = 'Fallback native UninstallString'
+            })
+        }
+        return @($steps)
+    }
+
+    if ($mgr -eq 'Winget') {
+        if ($Mode -eq 'Interactive') {
+            $steps.Add([PSCustomObject]@{
+                Method        = 'WingetInteractive'
+                Command       = 'winget'
+                Arguments     = @('uninstall', '--id', $id, '--exact', '--interactive')
+                IsInteractive = $true
+                Description   = "Winget interactive uninstall ($id)"
+            })
+            if ($isStore) {
+                $steps.Add([PSCustomObject]@{
+                    Method        = 'NativeAppx'
+                    Command       = $id
+                    Arguments     = $null
+                    IsInteractive = $false
+                    Description   = 'Fallback Remove-AppxPackage for Store app'
+                })
+            }
+            if (-not [string]::IsNullOrWhiteSpace($msiCode)) {
+                $steps.Add([PSCustomObject]@{
+                    Method        = 'MsiInteractive'
+                    Command       = 'msiexec.exe'
+                    Arguments     = (Get-MsiUninstallArguments -ProductCode $msiCode -Interactive)
+                    IsInteractive = $true
+                    Description   = "Fallback MSI interactive uninstall ($msiCode)"
+                })
+            }
+            if (-not [string]::IsNullOrWhiteSpace($uCmd)) {
+                $steps.Add([PSCustomObject]@{
+                    Method        = 'NativeInteractive'
+                    Command       = $uCmd
+                    Arguments     = $null
+                    IsInteractive = $true
+                    Description   = 'Fallback native UninstallString'
+                })
+            }
+            return @($steps)
+        }
+
+        # Silent mode with full fallback chain
+        $steps.Add([PSCustomObject]@{
+            Method        = 'WingetSilent'
+            Command       = 'winget'
+            Arguments     = @('uninstall', '--id', $id, '--exact', '--silent', '--disable-interactivity')
+            IsInteractive = $false
+            Description   = "Winget silent uninstall ($id)"
+        })
+        if ($isStore) {
+            $steps.Add([PSCustomObject]@{
+                Method        = 'NativeAppx'
+                Command       = $id
+                Arguments     = $null
+                IsInteractive = $false
+                Description   = 'Fallback Remove-AppxPackage for Store app'
+            })
+        }
+        if (-not [string]::IsNullOrWhiteSpace($msiCode)) {
+            $steps.Add([PSCustomObject]@{
+                Method        = 'MsiSilent'
+                Command       = 'msiexec.exe'
+                Arguments     = (Get-MsiUninstallArguments -ProductCode $msiCode)
+                IsInteractive = $false
+                Description   = "Fallback MSI silent uninstall ($msiCode)"
+            })
+        }
+        if (-not [string]::IsNullOrWhiteSpace($qCmd)) {
+            $steps.Add([PSCustomObject]@{
+                Method        = 'NativeQuiet'
+                Command       = $qCmd
+                Arguments     = $null
+                IsInteractive = $false
+                Description   = 'Fallback native QuietUninstallString'
+            })
+        }
+        if (-not [string]::IsNullOrWhiteSpace($uCmd)) {
+            $steps.Add([PSCustomObject]@{
+                Method        = 'NativeInteractive'
+                Command       = $uCmd
+                Arguments     = $null
+                IsInteractive = $true
+                Description   = 'Fallback native interactive UninstallString'
+            })
+        } elseif (-not $isStore) {
+            $steps.Add([PSCustomObject]@{
+                Method        = 'WingetInteractive'
+                Command       = 'winget'
+                Arguments     = @('uninstall', '--id', $id, '--exact', '--interactive')
+                IsInteractive = $true
+                Description   = "Fallback Winget interactive uninstall ($id)"
+            })
+        }
+        return @($steps)
+    }
+
+    # Native Registry apps
+    if ($Mode -eq 'Interactive') {
+        if (-not [string]::IsNullOrWhiteSpace($msiCode)) {
+            $steps.Add([PSCustomObject]@{
+                Method        = 'MsiInteractive'
+                Command       = 'msiexec.exe'
+                Arguments     = (Get-MsiUninstallArguments -ProductCode $msiCode -Interactive)
+                IsInteractive = $true
+                Description   = "MSI interactive uninstall ($msiCode)"
+            })
+        }
+        if (-not [string]::IsNullOrWhiteSpace($uCmd)) {
+            $steps.Add([PSCustomObject]@{
+                Method        = 'NativeInteractive'
+                Command       = $uCmd
+                Arguments     = $null
+                IsInteractive = $true
+                Description   = 'Native interactive UninstallString'
+            })
+        }
+        return @($steps)
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($msiCode)) {
+        $steps.Add([PSCustomObject]@{
+            Method        = 'MsiSilent'
+            Command       = 'msiexec.exe'
+            Arguments     = (Get-MsiUninstallArguments -ProductCode $msiCode)
+            IsInteractive = $false
+            Description   = "MSI silent uninstall ($msiCode)"
+        })
+    }
+    if (-not [string]::IsNullOrWhiteSpace($qCmd)) {
+        $steps.Add([PSCustomObject]@{
+            Method        = 'NativeQuiet'
+            Command       = $qCmd
+            Arguments     = $null
+            IsInteractive = $false
+            Description   = 'Native QuietUninstallString'
+        })
+    }
+    if (-not [string]::IsNullOrWhiteSpace($uCmd) -and $uCmd -ne $qCmd) {
+        $steps.Add([PSCustomObject]@{
+            Method        = 'NativeInteractive'
+            Command       = $uCmd
+            Arguments     = $null
+            IsInteractive = $true
+            Description   = 'Fallback native interactive UninstallString'
+        })
+    }
+    return @($steps)
+}
+
+function Find-RunningAppProcesses {
+    param(
+        [object[]]$Apps = @(),
+        [object[]]$ProcessList = $null
+    )
+
+    $ignoredNames = @(
+        'msiexec','cmd','powershell','pwsh','conhost','rundll32','explorer','svchost','csrss',
+        'wininit','services','lsass','dwm','taskhostw','sihost','dllhost','regsvr32','setup',
+        'uninstall','uninst','unins000','unins001','installer','updater','update'
+    )
+
+    $procs = if ($null -ne $ProcessList) {
+        @($ProcessList)
+    } else {
+        @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
+            $pPath = $null
+            try { $pPath = $_.MainModule.FileName } catch {}
+            [PSCustomObject]@{
+                Id              = $_.Id
+                ProcessName     = $_.ProcessName
+                Path            = $pPath
+                MainWindowTitle = $_.MainWindowTitle
+            }
+        })
+    }
+
+    $matches = [System.Collections.Generic.List[psobject]]::new()
+    $seenPid = New-Object 'System.Collections.Generic.HashSet[int]'
+
+    foreach ($app in @($Apps)) {
+        if ($null -eq $app) { continue }
+        $appName = if ($app.PSObject.Properties['Name']) { [string]$app.Name } else { '' }
+        $instLoc = if ($app.PSObject.Properties['InstallLocation']) { [string]$app.InstallLocation } else { '' }
+        $hasSafeLoc = Test-SafeInstallLocation -Path $instLoc
+        $normLoc = if ($hasSafeLoc) { $instLoc.Trim().TrimEnd('\').ToLowerInvariant() + '\' } else { '' }
+
+        $exeHint = ''
+        if ($app.PSObject.Properties['UninstallCommand'] -and -not [string]::IsNullOrWhiteSpace([string]$app.UninstallCommand)) {
+            $parsed = Split-CommandLine -CommandLine ([string]$app.UninstallCommand)
+            if ($parsed -and -not [string]::IsNullOrWhiteSpace($parsed.FilePath)) {
+                $base = [System.IO.Path]::GetFileNameWithoutExtension($parsed.FilePath).ToLowerInvariant()
+                if ($base -notin $ignoredNames -and $base.Length -ge 4 -and $base -notmatch '^unins') {
+                    $exeHint = $base
+                }
+            }
+        }
+
+        foreach ($p in $procs) {
+            if ($null -eq $p) { continue }
+            $pName = if ($p.PSObject.Properties['ProcessName']) { ([string]$p.ProcessName).ToLowerInvariant() } else { '' }
+            if ([string]::IsNullOrWhiteSpace($pName) -or $pName -in $ignoredNames) { continue }
+            if ($p.Id -eq $PID) { continue }
+
+            $pPath = if ($p.PSObject.Properties['Path'] -and $p.Path) { ([string]$p.Path).ToLowerInvariant() } else { '' }
+            $isMatch = $false
+            if ($hasSafeLoc -and -not [string]::IsNullOrWhiteSpace($pPath) -and $pPath.StartsWith($normLoc)) {
+                $isMatch = $true
+            } elseif (-not [string]::IsNullOrWhiteSpace($exeHint) -and $pName -eq $exeHint) {
+                $isMatch = $true
+            }
+
+            if ($isMatch -and $seenPid.Add([int]$p.Id)) {
+                $matches.Add([PSCustomObject]@{
+                    Selected        = $true
+                    Id              = [int]$p.Id
+                    ProcessName     = [string]$p.ProcessName
+                    Path            = if ($p.PSObject.Properties['Path']) { [string]$p.Path } else { '' }
+                    MainWindowTitle = if ($p.PSObject.Properties['MainWindowTitle']) { [string]$p.MainWindowTitle } else { '' }
+                    AppName         = $appName
+                })
+            }
+        }
+    }
+    return @($matches)
+}
+
+function Get-UninstallBackupDir {
+    param([string]$OverrideBaseDir)
+    $baseDir = if (-not [string]::IsNullOrWhiteSpace($OverrideBaseDir)) {
+        $OverrideBaseDir
+    } else {
+        $appData = if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) { $env:APPDATA } else { [Environment]::GetFolderPath('ApplicationData') }
+        Join-Path (Join-Path $appData 'WinToolsUI') 'UninstallBackups'
+    }
+    $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss')
+    return (Join-Path $baseDir $stamp)
+}
+
+function Export-RegistryKeyBackup {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RegistryPath,
+        [Parameter(Mandatory = $true)]
+        [string]$BackupDir
+    )
+    try {
+        if (-not (Test-Path -LiteralPath $BackupDir)) {
+            New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
+        }
+        $nativeKey = $RegistryPath -replace '^HKLM:\\', 'HKLM\' -replace '^HKCU:\\', 'HKCU\' -replace '^HKEY_LOCAL_MACHINE\\', 'HKLM\' -replace '^HKEY_CURRENT_USER\\', 'HKCU\'
+        $safeName = ($nativeKey -replace '[^a-zA-Z0-9_-]', '_')
+        if ($safeName.Length -gt 80) { $safeName = $safeName.Substring($safeName.Length - 80) }
+        $outFile = Join-Path $BackupDir "$safeName.reg"
+        $proc = Start-Process -FilePath 'reg.exe' -ArgumentList @('export', $nativeKey, $outFile, '/y') -NoNewWindow -Wait -PassThru -ErrorAction Stop
+        if ($proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $outFile)) {
+            return [PSCustomObject]@{ Success = $true; BackupFile = $outFile; Error = $null }
+        }
+        return [PSCustomObject]@{ Success = $false; BackupFile = $null; Error = "reg.exe exited with code $($proc.ExitCode)" }
+    } catch {
+        return [PSCustomObject]@{ Success = $false; BackupFile = $null; Error = $_.Exception.Message }
+    }
+}
+
+function Get-DirectorySizeBounded {
+    param(
+        [string]$Path,
+        [int]$MaxFiles = 1500
+    )
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+        return [int64]0
+    }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (-not $item.PSIsContainer) { return [int64]$item.Length }
+        $total = [int64]0
+        $count = 0
+        $stack = New-Object 'System.Collections.Generic.Stack[string]'
+        $stack.Push($Path)
+        while ($stack.Count -gt 0 -and $count -lt $MaxFiles) {
+            $cur = $stack.Pop()
+            try {
+                foreach ($f in [System.IO.Directory]::EnumerateFiles($cur)) {
+                    $count++
+                    try { $total += ([System.IO.FileInfo]::new($f)).Length } catch {}
+                    if ($count -ge $MaxFiles) { break }
+                }
+                if ($count -lt $MaxFiles) {
+                    foreach ($d in [System.IO.Directory]::EnumerateDirectories($cur)) {
+                        try {
+                            $di = [System.IO.DirectoryInfo]::new($d)
+                            if (($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+                                $stack.Push($d)
+                            }
+                        } catch {}
+                    }
+                }
+            } catch {}
+        }
+        return $total
+    } catch {
+        return [int64]0
+    }
+}
+
+function Format-LeftoverSize {
+    param([int64]$Bytes)
+    if ($Bytes -le 0) { return '-' }
+    if ($Bytes -ge 1GB) { return ('{0:N2} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:N1} MB' -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ('{0:N0} KB' -f ($Bytes / 1KB)) }
+    return "$Bytes B"
+}
+
 function Get-SafeLeftoverPaths {
     param(
         [string]$AppId,
         [string]$AppName,
         [string]$Manager = "Winget",
-        [string[]]$BaseDirs = @($env:LOCALAPPDATA, $env:APPDATA, $env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)}),
-        [string[]]$RegBases = @("HKCU:\SOFTWARE", "HKLM:\SOFTWARE")
+        [string]$Publisher = "",
+        [string]$InstallLocation = "",
+        [string]$RegistryKeyPath = "",
+        [string[]]$BaseDirs = $null,
+        [string[]]$RegBases = @("HKCU:\SOFTWARE", "HKLM:\SOFTWARE", "HKLM:\SOFTWARE\WOW6432Node"),
+        [bool]$IncludeShortcuts = $true,
+        [bool]$IncludeRunKeys = $true,
+        [bool]$IncludeScheduledTasks = $true,
+        [string[]]$ShortcutDirs = $null,
+        [string[]]$RunKeyPaths = @(
+            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+        ),
+        [object[]]$ScheduledTaskList = $null
     )
 
+    if ($null -eq $BaseDirs) {
+        $localLow = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { Join-Path $env:USERPROFILE 'AppData\LocalLow' } else { $null }
+        $BaseDirs = @($env:LOCALAPPDATA, $localLow, $env:APPDATA, $env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    }
+
+    $leftovers = [System.Collections.Generic.List[psobject]]::new()
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    $addLeftover = {
+        param([string]$Confidence, [string]$Type, [string]$Path, [string]$ValueName = '', [int64]$SizeBytes = 0)
+        $dedupKey = "$Type|$Path|$ValueName"
+        if ($seen.Add($dedupKey)) {
+            $leftovers.Add([PSCustomObject]@{
+                Selected    = $false
+                Confidence  = $Confidence
+                Type        = $Type
+                Path        = $Path
+                ValueName   = $ValueName
+                SizeBytes   = $SizeBytes
+                SizeDisplay = if ($Type -in @('Folder', 'Shortcut')) { Format-LeftoverSize -Bytes $SizeBytes } else { '-' }
+                AppName     = $AppName
+            })
+        }
+    }
+
+    # --- HIGH CONFIDENCE ---
+    # 1. Exact InstallLocation (if still present and safe)
+    $hasSafeInstallLoc = Test-SafeInstallLocation -Path $InstallLocation
+    $normInstallLoc = ''
+    if ($hasSafeInstallLoc) {
+        $cleanLoc = $InstallLocation.Trim().Trim('"').TrimEnd('\')
+        $normInstallLoc = $cleanLoc.ToLowerInvariant()
+        if (Test-Path -LiteralPath $cleanLoc -ErrorAction SilentlyContinue) {
+            $sz = Get-DirectorySizeBounded -Path $cleanLoc
+            & $addLeftover 'High' 'Folder' $cleanLoc '' $sz
+        }
+    }
+
+    # 2. Orphaned Uninstall Registry Key (if still present)
+    if (-not [string]::IsNullOrWhiteSpace($RegistryKeyPath) -and ($RegistryKeyPath -match '^(HKLM|HKCU):\\SOFTWARE\\(WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Uninstall\\.+')) {
+        if (Test-Path -LiteralPath $RegistryKeyPath -ErrorAction SilentlyContinue) {
+            & $addLeftover 'High' 'Registry' $RegistryKeyPath '' 0
+        }
+    }
+
+    # 3. Exact Publisher\AppName folders in AppData / ProgramData
+    $unsafe = @(
+        'microsoft','windows','intel','amd','nvidia','system','software','common','program','programs',
+        'google','apple','adobe','oracle','java','video','music','documents','desktop','downloads',
+        'users','admin','local','roaming','temp','open','free','smart','driver','update','runtime',
+        'redistributable','visual','studio','office','tools','utility','client','server','corp','inc','llc','ltd'
+    )
+
+    $cleanPub = if (-not [string]::IsNullOrWhiteSpace($Publisher)) { ($Publisher.Trim() -replace '[:*?"<>|\[\]\\/]', '') } else { '' }
+    $cleanApp = if (-not [string]::IsNullOrWhiteSpace($AppName)) { ($AppName.Trim() -replace '\s+v?\d+(\.\d+)+.*$', '' -replace '[:*?"<>|\[\]\\/]', '').Trim() } else { '' }
+    if ($cleanPub.Length -gt 2 -and $cleanApp.Length -gt 3 -and ($cleanApp.ToLowerInvariant() -notin $unsafe)) {
+        $pubAppRel = Join-Path $cleanPub $cleanApp
+        foreach ($dir in $BaseDirs) {
+            $p = Join-Path $dir $pubAppRel
+            if (Test-Path -LiteralPath $p -ErrorAction SilentlyContinue) {
+                $sz = Get-DirectorySizeBounded -Path $p
+                & $addLeftover 'High' 'Folder' $p '' $sz
+            }
+        }
+        foreach ($reg in $RegBases) {
+            if ([string]::IsNullOrWhiteSpace($reg)) { continue }
+            $p = Join-Path $reg $pubAppRel
+            if (Test-Path -LiteralPath $p -ErrorAction SilentlyContinue) {
+                & $addLeftover 'High' 'Registry' $p '' 0
+            }
+        }
+    }
+
+    # 4. Shortcuts (.lnk) pointing inside InstallLocation
+    if ($IncludeShortcuts -and $hasSafeInstallLoc) {
+        if ($null -eq $ShortcutDirs) {
+            $ShortcutDirs = @(
+                [Environment]::GetFolderPath('Desktop'),
+                [Environment]::GetFolderPath('CommonDesktopDirectory'),
+                [Environment]::GetFolderPath('StartMenu'),
+                [Environment]::GetFolderPath('CommonStartMenu')
+            ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+        }
+        $wsh = $null
+        try { $wsh = New-Object -ComObject WScript.Shell } catch {}
+        if ($wsh) {
+            try {
+                foreach ($sDir in @($ShortcutDirs)) {
+                    if ([string]::IsNullOrWhiteSpace($sDir) -or -not (Test-Path -LiteralPath $sDir -ErrorAction SilentlyContinue)) { continue }
+                    $lnks = @(Get-ChildItem -LiteralPath $sDir -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue)
+                    foreach ($lnk in $lnks) {
+                        try {
+                            $sc = $wsh.CreateShortcut($lnk.FullName)
+                            $tgt = if ($sc -and $sc.TargetPath) { ([string]$sc.TargetPath).Trim().ToLowerInvariant() } else { '' }
+                            if (-not [string]::IsNullOrWhiteSpace($tgt) -and ($tgt -eq $normInstallLoc -or $tgt.StartsWith("$normInstallLoc\"))) {
+                                & $addLeftover 'High' 'Shortcut' $lnk.FullName '' ([int64]$lnk.Length)
+                            }
+                        } catch {}
+                    }
+                }
+            } finally {
+                try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wsh) } catch {}
+            }
+        }
+    }
+
+    # 5. Startup Run keys pointing inside InstallLocation
+    if ($IncludeRunKeys -and $hasSafeInstallLoc) {
+        foreach ($rk in @($RunKeyPaths)) {
+            if ([string]::IsNullOrWhiteSpace($rk) -or -not (Test-Path -LiteralPath $rk -ErrorAction SilentlyContinue)) { continue }
+            try {
+                $props = Get-ItemProperty -LiteralPath $rk -ErrorAction Stop
+                foreach ($prop in $props.PSObject.Properties) {
+                    if ($prop.Name -in @('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider')) { continue }
+                    $valStr = ([string]$prop.Value).ToLowerInvariant()
+                    if ($valStr.Contains($normInstallLoc)) {
+                        & $addLeftover 'High' 'RunValue' $rk $prop.Name 0
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    # 6. Scheduled Tasks pointing inside InstallLocation (lightweight COM, no ScheduledTasks module)
+    if ($IncludeScheduledTasks -and $hasSafeInstallLoc) {
+        $tasksToCheck = @()
+        if ($null -ne $ScheduledTaskList) {
+            $tasksToCheck = @($ScheduledTaskList)
+        } else {
+            $sched = $null
+            try {
+                $sched = New-Object -ComObject 'Schedule.Service'
+                $sched.Connect()
+                $collected = [System.Collections.Generic.List[psobject]]::new()
+                $folderStack = New-Object 'System.Collections.Generic.Stack[object]'
+                $folderStack.Push($sched.GetFolder('\'))
+                while ($folderStack.Count -gt 0) {
+                    $fld = $folderStack.Pop()
+                    try {
+                        foreach ($t in @($fld.GetTasks(0))) {
+                            $execPaths = [System.Collections.Generic.List[string]]::new()
+                            try {
+                                foreach ($act in @($t.Definition.Actions)) {
+                                    if ($act.Type -eq 0 -and $act.Path) { $execPaths.Add([string]$act.Path) }
+                                }
+                            } catch {}
+                            if ($execPaths.Count -gt 0) {
+                                $collected.Add([PSCustomObject]@{ TaskPath = [string]$t.Path; ExecutePaths = @($execPaths) })
+                            }
+                        }
+                    } catch {}
+                    try {
+                        foreach ($sf in @($fld.GetFolders(0))) { $folderStack.Push($sf) }
+                    } catch {}
+                }
+                $tasksToCheck = @($collected)
+            } catch {} finally {
+                if ($sched) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sched) } catch {} }
+            }
+        }
+
+        foreach ($tk in $tasksToCheck) {
+            if ($null -eq $tk) { continue }
+            $tPath = if ($tk.PSObject.Properties['TaskPath']) { [string]$tk.TaskPath } else { '' }
+            $ePaths = if ($tk.PSObject.Properties['ExecutePaths']) { @($tk.ExecutePaths) } else { @() }
+            foreach ($ep in $ePaths) {
+                $epClean = ([string]$ep).Trim().Trim('"').ToLowerInvariant()
+                if (-not [string]::IsNullOrWhiteSpace($epClean) -and ($epClean -eq $normInstallLoc -or $epClean.StartsWith("$normInstallLoc\"))) {
+                    & $addLeftover 'High' 'ScheduledTask' $tPath '' 0
+                    break
+                }
+            }
+        }
+    }
+
+    # --- MEDIUM CONFIDENCE ---
     $terms = [System.Collections.Generic.List[string]]::new()
 
     # Do not derive path tokens from Native registry uninstall commands or Appx PackageFullNames
     if ($Manager -notin @('Native', 'NativeAppx') -and -not [string]::IsNullOrWhiteSpace($AppId)) {
-        if ($AppId -notmatch '[:*?"<>|]' -and $AppId -notmatch '\.\.') {
+        if ($AppId -notmatch '[:*?"<>|]' -and $AppId -notmatch '\.\.' -and $AppId -notmatch '^ARP\\') {
             $parts = $AppId -split '\.'
             if ($parts.Count -ge 2) {
                 $terms.Add("$($parts[0])\$($parts[1])")
@@ -331,19 +1199,14 @@ function Get-SafeLeftoverPaths {
         }
     }
 
-    # Extract the first distinct safe word of the App Name
+    # Extract clean app name and first distinct safe word of the App Name
+    if ($cleanApp.Length -gt 3 -and ($cleanApp.ToLowerInvariant() -notin $unsafe)) {
+        $terms.Add($cleanApp)
+    }
     if (-not [string]::IsNullOrWhiteSpace($AppName)) {
         $nameWord = ($AppName -split '\s+') | Where-Object { $_.Length -gt 3 -and $_ -match '^[a-zA-Z0-9_-]+$' } | Select-Object -First 1
         if ($nameWord) { $terms.Add($nameWord) }
     }
-
-    # Strict blacklist to prevent matching OS/Shared components or generic words
-    $unsafe = @(
-        'microsoft','windows','intel','amd','nvidia','system','software','common','program','programs',
-        'google','apple','adobe','oracle','java','video','music','documents','desktop','downloads',
-        'users','admin','local','roaming','temp','open','free','smart','driver','update','runtime',
-        'redistributable','visual','studio','office','driver','tools','utility','client','server'
-    )
 
     $validTerms = $terms | Where-Object {
         $t = $_
@@ -355,30 +1218,110 @@ function Get-SafeLeftoverPaths {
         return $true
     } | Select-Object -Unique
 
-    $leftovers = [System.Collections.Generic.List[psobject]]::new()
-    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-
     foreach ($term in $validTerms) {
         foreach ($dir in $BaseDirs) {
             if ([string]::IsNullOrWhiteSpace($dir)) { continue }
             $p = Join-Path $dir $term
             if ($p.Length -gt ($dir.Length + 2) -and (Test-Path -LiteralPath $p -ErrorAction SilentlyContinue)) {
-                if ($seen.Add($p)) {
-                    $leftovers.Add([PSCustomObject]@{ Selected = $false; Type = "Folder"; Path = $p })
-                }
+                $sz = Get-DirectorySizeBounded -Path $p
+                & $addLeftover 'Medium' 'Folder' $p '' $sz
             }
         }
         foreach ($reg in $RegBases) {
             if ([string]::IsNullOrWhiteSpace($reg)) { continue }
             $p = Join-Path $reg $term
             if ($p.Length -gt ($reg.Length + 2) -and (Test-Path -LiteralPath $p -ErrorAction SilentlyContinue)) {
-                if ($seen.Add($p)) {
-                    $leftovers.Add([PSCustomObject]@{ Selected = $false; Type = "Registry"; Path = $p })
-                }
+                & $addLeftover 'Medium' 'Registry' $p '' 0
             }
         }
     }
-    return @($leftovers)
+
+    # Sort High confidence first, then Type, then Path
+    return @($leftovers | Sort-Object @{ Expression = { if ($_.Confidence -eq 'High') { 0 } else { 1 } } }, Type, Path)
+}
+
+function Remove-LeftoverItemSafe {
+    param(
+        [Parameter(Mandatory = $true)]
+        [psobject]$Item,
+        [bool]$UseRecycleBin = $true,
+        [string]$BackupDir = $null
+    )
+
+    $type = [string]$Item.Type
+    $path = [string]$Item.Path
+    $valName = if ($Item.PSObject.Properties['ValueName']) { [string]$Item.ValueName } else { '' }
+    $backupFile = $null
+
+    try {
+        switch ($type) {
+            'Folder' {
+                if (-not (Test-Path -LiteralPath $path)) {
+                    return [PSCustomObject]@{ Success = $true; Message = 'Already removed'; BackupFile = $null }
+                }
+                if ($UseRecycleBin) {
+                    Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+                    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(
+                        $path,
+                        [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
+                        [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin
+                    )
+                    return [PSCustomObject]@{ Success = $true; Message = 'Moved to Recycle Bin'; BackupFile = $null }
+                } else {
+                    Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
+                    return [PSCustomObject]@{ Success = $true; Message = 'Permanently deleted'; BackupFile = $null }
+                }
+            }
+            'Shortcut' {
+                if (-not (Test-Path -LiteralPath $path)) {
+                    return [PSCustomObject]@{ Success = $true; Message = 'Already removed'; BackupFile = $null }
+                }
+                if ($UseRecycleBin) {
+                    Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+                    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(
+                        $path,
+                        [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,
+                        [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin
+                    )
+                    return [PSCustomObject]@{ Success = $true; Message = 'Moved to Recycle Bin'; BackupFile = $null }
+                } else {
+                    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+                    return [PSCustomObject]@{ Success = $true; Message = 'Permanently deleted'; BackupFile = $null }
+                }
+            }
+            'Registry' {
+                if (-not (Test-Path -LiteralPath $path)) {
+                    return [PSCustomObject]@{ Success = $true; Message = 'Already removed'; BackupFile = $null }
+                }
+                if (-not [string]::IsNullOrWhiteSpace($BackupDir)) {
+                    $bk = Export-RegistryKeyBackup -RegistryPath $path -BackupDir $BackupDir
+                    if ($bk.Success) { $backupFile = $bk.BackupFile }
+                }
+                Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
+                return [PSCustomObject]@{ Success = $true; Message = if ($backupFile) { 'Backed up & removed' } else { 'Removed' }; BackupFile = $backupFile }
+            }
+            'RunValue' {
+                if (-not [string]::IsNullOrWhiteSpace($BackupDir)) {
+                    $bk = Export-RegistryKeyBackup -RegistryPath $path -BackupDir $BackupDir
+                    if ($bk.Success) { $backupFile = $bk.BackupFile }
+                }
+                Remove-ItemProperty -LiteralPath $path -Name $valName -Force -ErrorAction Stop
+                return [PSCustomObject]@{ Success = $true; Message = if ($backupFile) { 'Backed up & removed startup entry' } else { 'Removed startup entry' }; BackupFile = $backupFile }
+            }
+            'ScheduledTask' {
+                $proc = Start-Process -FilePath 'schtasks.exe' -ArgumentList @('/Delete', '/TN', $path, '/F') -NoNewWindow -Wait -PassThru -ErrorAction Stop
+                if ($proc.ExitCode -eq 0) {
+                    return [PSCustomObject]@{ Success = $true; Message = 'Scheduled task deleted'; BackupFile = $null }
+                }
+                return [PSCustomObject]@{ Success = $false; Message = "schtasks exited with code $($proc.ExitCode)"; BackupFile = $null }
+            }
+            default {
+                return [PSCustomObject]@{ Success = $false; Message = "Unsupported leftover type: $type"; BackupFile = $null }
+            }
+        }
+    } catch {
+        return [PSCustomObject]@{ Success = $false; Message = $_.Exception.Message; BackupFile = $backupFile }
+    }
 }
 
 function ConvertFrom-WingetPinOutput {
@@ -6291,7 +7234,9 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                         <Separator/>
                                         <MenuItem Name="InstalledMenuHoldToggle" Header="Hold / Unhold Updates" />
                                         <Separator/>
-                                        <MenuItem Name="InstalledMenuUninstall" Header="Uninstall" />
+                                        <MenuItem Name="InstalledMenuUninstall" Header="Uninstall (Silent + Fallback)" />
+                                        <MenuItem Name="InstalledMenuUninstallInteractive" Header="Uninstall (Interactive)" />
+                                        <MenuItem Name="InstalledMenuForceUninstall" Header="Force Uninstall / Remove Broken Entry" Foreground="#FF6B6B" />
                                     </ContextMenu>
                                 </DataGrid.ContextMenu>
                             </DataGrid>
@@ -6333,7 +7278,9 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                                         <Separator/>
                                         <MenuItem Name="WindowsAppsMenuHoldToggle" Header="Hold / Unhold Updates" />
                                         <Separator/>
-                                        <MenuItem Name="WindowsAppsMenuUninstall" Header="Uninstall" />
+                                        <MenuItem Name="WindowsAppsMenuUninstall" Header="Uninstall (Silent + Fallback)" />
+                                        <MenuItem Name="WindowsAppsMenuUninstallInteractive" Header="Uninstall (Interactive)" />
+                                        <MenuItem Name="WindowsAppsMenuForceUninstall" Header="Force Uninstall / Remove Broken Entry" Foreground="#FF6B6B" />
                                     </ContextMenu>
                                 </DataGrid.ContextMenu>
                             </DataGrid>
@@ -6345,6 +7292,7 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
                         <Button Name="DeselectAllInstalledBtn" Content="Deselect" Padding="8" Width="80" Margin="0,0,8,5"/>
                         <Button Name="HoldToggleBtn" Content="Hold / Unhold" Padding="8" Width="115" Foreground="#F0B429" FontWeight="Bold" Margin="0,0,10,5"/>
                         <CheckBox Name="CreateRestorePointUpdateCheck" Content="Create Restore Point" IsChecked="False" VerticalAlignment="Center" Margin="0,0,12,5" Foreground="{StaticResource TextForeground}"/>
+                        <CheckBox Name="RemoveProvisionedAppxCheck" Content="Remove Provisioned (Store)" IsChecked="False" VerticalAlignment="Center" Margin="0,0,12,5" Foreground="{StaticResource TextForeground}" ToolTip="When running as Admin, also removes the Appx Provisioned Package for Windows/Store apps so they are not reinstalled for new users."/>
                         <Button Name="UninstallBtn" Content="Uninstall Selected" Padding="8" Width="135" Foreground="#FF6B6B" FontWeight="Bold" Margin="0,0,8,5"/>
                         <Button Name="UpdateBtn" Content="Update Selected" Padding="8" Width="130" Foreground="#6BA4FF" FontWeight="Bold" Margin="0,0,8,5"/>
                         <Button Name="UpdateAllBtn" Content="Update All Apps" Padding="8" Width="130" Foreground="#73D96B" FontWeight="Bold" Margin="0,0,0,5"/>
@@ -8095,12 +9043,17 @@ $InstalledMenuDetails = $Window.FindName("InstalledMenuDetails")
 $InstalledMenuCopyId = $Window.FindName("InstalledMenuCopyId")
 $InstalledMenuHoldToggle = $Window.FindName("InstalledMenuHoldToggle")
 $InstalledMenuUninstall = $Window.FindName("InstalledMenuUninstall")
+$InstalledMenuUninstallInteractive = $Window.FindName("InstalledMenuUninstallInteractive")
+$InstalledMenuForceUninstall = $Window.FindName("InstalledMenuForceUninstall")
 
 $WindowsAppsGrid = $Window.FindName("WindowsAppsGrid")
 $WindowsAppsMenuDetails = $Window.FindName("WindowsAppsMenuDetails")
 $WindowsAppsMenuCopyId = $Window.FindName("WindowsAppsMenuCopyId")
 $WindowsAppsMenuHoldToggle = $Window.FindName("WindowsAppsMenuHoldToggle")
 $WindowsAppsMenuUninstall = $Window.FindName("WindowsAppsMenuUninstall")
+$WindowsAppsMenuUninstallInteractive = $Window.FindName("WindowsAppsMenuUninstallInteractive")
+$WindowsAppsMenuForceUninstall = $Window.FindName("WindowsAppsMenuForceUninstall")
+$RemoveProvisionedAppxCheck = $Window.FindName("RemoveProvisionedAppxCheck")
 
 $script:HeldAppsConfig = Get-HeldAppsConfig
 if ($SyncNativePinCheck) {
@@ -8247,6 +9200,14 @@ function New-WorkerRunspacePool {
         'Get-WslFeatureStatesFast',
         'Invoke-WslCommandWithTimeout',
         'Split-CommandLine',
+        'Test-SafeInstallLocation',
+        'Get-RegistryUninstallEntries',
+        'Merge-InstalledAppsWithRegistry',
+        'Get-UninstallExitCodeInfo',
+        'Get-MsiUninstallArguments',
+        'Build-UninstallPlan',
+        'Get-UninstallBackupDir',
+        'Export-RegistryKeyBackup',
         'Get-OptProp',
         'Get-OptimizeCategoryDefinitions',
         'Get-WindowsBuildNumber',
@@ -8566,37 +9527,6 @@ $bgJobBlock = {
                     } else {
                         $Hash.LogQueue.Enqueue(">>> Winget not found. Loading installed apps natively via Registry & Appx...")
 
-                        $regPaths = @(
-                            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-                            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
-                            "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
-                        )
-
-                        $nativeApps = [System.Collections.Generic.List[psobject]]::new()
-                        foreach ($path in $regPaths) {
-                            Get-ItemProperty $path -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_.DisplayName) } | ForEach-Object {
-                                $uString = if ($_.QuietUninstallString) { $_.QuietUninstallString } else { $_.UninstallString }
-                                if (-not [string]::IsNullOrWhiteSpace($uString)) {
-                                    $nativeApps.Add([PSCustomObject]@{
-                                        Name             = $_.DisplayName
-                                        Id               = $_.PSChildName
-                                        Version          = if ($_.DisplayVersion) { $_.DisplayVersion } else { "Unknown" }
-                                        Extra            = ""
-                                        Source           = "Registry (Native)"
-                                        HasUpdate        = $false
-                                        Manager          = "Native"
-                                        UninstallCommand = $uString
-                                        IsSelected       = $false
-                                        IsHeldLocal      = $false
-                                        IsPinnedNative   = $false
-                                        IsHeld           = $false
-                                        HoldStatus       = ""
-                                    })
-                                }
-                            }
-                        }
-                        $combinedResults += @($nativeApps | Group-Object Name | ForEach-Object { $_.Group[0] })
-
                         if ($IsAdmin) {
                             $appxPackages = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue
                         } else {
@@ -8605,19 +9535,25 @@ $bgJobBlock = {
 
                         $appxPackages | Where-Object { $_.IsFramework -eq $false -and $_.NonRemovable -eq $false } | ForEach-Object {
                             $combinedResults += [PSCustomObject]@{
-                                Name             = $_.Name
-                                Id               = $_.PackageFullName
-                                Version          = $_.Version
-                                Extra            = ""
-                                Source           = "Appx (Native)"
-                                HasUpdate        = $false
-                                Manager          = "NativeAppx"
-                                UninstallCommand = $null
-                                IsSelected       = $false
-                                IsHeldLocal      = $false
-                                IsPinnedNative   = $false
-                                IsHeld           = $false
-                                HoldStatus       = ""
+                                Name                 = $_.Name
+                                Id                   = $_.PackageFullName
+                                Version              = $_.Version
+                                Extra                = ""
+                                Source               = "Appx (Native)"
+                                HasUpdate            = $false
+                                Manager              = "NativeAppx"
+                                UninstallCommand     = $null
+                                QuietUninstallString = ""
+                                Publisher            = $_.Publisher
+                                InstallLocation      = $_.InstallLocation
+                                RegistryKeyPath      = ""
+                                ProductCode          = $null
+                                WindowsInstaller     = $false
+                                IsSelected           = $false
+                                IsHeldLocal          = $false
+                                IsPinnedNative       = $false
+                                IsHeld               = $false
+                                HoldStatus           = ""
                             }
                         }
                     }
@@ -8649,6 +9585,11 @@ $bgJobBlock = {
                         }
                         $combinedResults += $parsedChoco
                     }
+
+                    # 3. Always enrich with Windows Registry Uninstall metadata and append Registry-only apps
+                    $Hash.LogQueue.Enqueue(">>> Cross-referencing Windows Registry uninstall metadata...")
+                    $regEntries = Get-RegistryUninstallEntries
+                    $combinedResults = @(Merge-InstalledAppsWithRegistry -Apps $combinedResults -RegistryEntries $regEntries)
                 }
                 finally {
                     if ($wingetPinPs) { try { $wingetPinPs.Dispose() } catch {} }
@@ -8701,55 +9642,250 @@ $bgJobBlock = {
                 $Hash.Result = "Success"
             }
             'Uninstall' {
+                $uninstallMode = 'Silent'
+                $removeProvisioned = $false
+                if ($Query -is [hashtable] -or ($Query -is [psobject] -and $Query -isnot [string])) {
+                    if ($Query['Mode']) { $uninstallMode = [string]$Query['Mode'] }
+                    elseif ($Query.PSObject.Properties['Mode'] -and $Query.Mode) { $uninstallMode = [string]$Query.Mode }
+                    if ($Query -is [hashtable] -and $Query.ContainsKey('RemoveProvisioned')) { $removeProvisioned = [bool]$Query['RemoveProvisioned'] }
+                    elseif ($Query.PSObject.Properties['RemoveProvisioned']) { $removeProvisioned = [bool]$Query.RemoveProvisioned }
+                }
+
                 if ($CreateRestore) {
                     $Hash.LogQueue.Enqueue(">>> Creating System Restore Point before uninstallation...")
                     New-BypassRestorePoint -Desc "WinToolsUI Uninstall" | Out-Null
                 }
-                foreach ($item in @($Id)) {
-                    if ($item -is [string]) {
-                        $targetId = $item; $mgr = $Manager; $uCmd = $item
-                    } else {
-                        $targetId = $item.Id; $mgr = $item.Manager
-                        $uCmd = if ($item.PSObject.Properties['UninstallCommand'] -and $item.UninstallCommand) { $item.UninstallCommand } else { $item.Id }
-                    }
 
-                    if ($mgr -eq 'Chocolatey') {
-                        $Hash.LogQueue.Enqueue("`r`n>>> Executing: choco uninstall $targetId")
-                        & choco uninstall $targetId -y 2>&1 | ForEach-Object { Write-FilteredLog $_ }
-                    } elseif ($mgr -eq 'Native') {
-                        $Hash.LogQueue.Enqueue("`r`n>>> Executing Native Uninstaller...")
-                        $Hash.LogQueue.Enqueue("Command: $uCmd")
-                        try {
-                            $parsedCmd = Split-CommandLine -CommandLine $uCmd
-                            if ($parsedCmd -and (Test-Path -LiteralPath $parsedCmd.FilePath -ErrorAction SilentlyContinue)) {
-                                if ([string]::IsNullOrWhiteSpace($parsedCmd.Arguments)) {
-                                    Start-Process -FilePath $parsedCmd.FilePath -Wait -ErrorAction Stop
-                                } else {
-                                    Start-Process -FilePath $parsedCmd.FilePath -ArgumentList $parsedCmd.Arguments -Wait -ErrorAction Stop
-                                }
-                            } else {
-                                Start-Process cmd.exe -ArgumentList "/c", "`"$uCmd`"" -Wait -WindowStyle Hidden -ErrorAction Stop
-                            }
-                            $Hash.LogQueue.Enqueue("Uninstall triggered successfully.")
-                        } catch {
-                            $Hash.LogQueue.Enqueue("Error triggering uninstall: $($_.Exception.Message)")
-                        }
-                    } elseif ($mgr -eq 'NativeAppx') {
-                        $Hash.LogQueue.Enqueue("`r`n>>> Removing Appx Package: $targetId")
-                        try {
-                            if ($IsAdmin) { Remove-AppxPackage -Package $targetId -AllUsers -ErrorAction Stop }
-                            else { Remove-AppxPackage -Package $targetId -ErrorAction Stop }
-                            $Hash.LogQueue.Enqueue("Appx Package removed successfully.")
-                        } catch {
-                            $Hash.LogQueue.Enqueue("Error: $($_.Exception.Message)")
-                        }
+                $sessionBackupDir = $null
+                $uninstallResults = [System.Collections.Generic.List[psobject]]::new()
+
+                $invokeNativeCommand = {
+                    param([string]$CmdLine, [bool]$Hidden = $false)
+                    $parsedCmd = Split-CommandLine -CommandLine $CmdLine
+                    if ($parsedCmd -and (Test-Path -LiteralPath $parsedCmd.FilePath -ErrorAction SilentlyContinue)) {
+                        $spParams = @{ FilePath = $parsedCmd.FilePath; Wait = $true; PassThru = $true; ErrorAction = 'Stop' }
+                        if (-not [string]::IsNullOrWhiteSpace($parsedCmd.Arguments)) { $spParams['ArgumentList'] = $parsedCmd.Arguments }
+                        if ($Hidden) { $spParams['WindowStyle'] = 'Hidden' }
+                        $proc = Start-Process @spParams
+                        return [int]$proc.ExitCode
                     } else {
-                        $Hash.LogQueue.Enqueue("`r`n>>> Executing: winget uninstall $targetId")
-                        $wingetArgs = @("uninstall", "--id", $targetId, "--exact", "--silent", "--disable-interactivity")
-                        & winget @wingetArgs 2>&1 | ForEach-Object { Write-FilteredLog $_ }
+                        $spParams = @{ FilePath = 'cmd.exe'; ArgumentList = @('/c', "`"$CmdLine`""); Wait = $true; PassThru = $true; ErrorAction = 'Stop' }
+                        if ($Hidden) { $spParams['WindowStyle'] = 'Hidden' }
+                        $proc = Start-Process @spParams
+                        return [int]$proc.ExitCode
                     }
                 }
-                $Hash.Result = "Success"
+
+                $removeProvisionedHelper = {
+                    param([string]$AppIdVal, [string]$AppNameVal)
+                    if (-not $removeProvisioned -or -not $IsAdmin) { return }
+                    try {
+                        $baseName = ($AppIdVal -replace '^MSIX\\', '' -replace '_[0-9a-zA-Z\.~]+$', '')
+                        $prov = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object {
+                            ($_.DisplayName -eq $baseName) -or ($_.PackageName -like "*$baseName*") -or (-not [string]::IsNullOrWhiteSpace($AppNameVal) -and $_.DisplayName -eq $AppNameVal)
+                        })
+                        foreach ($pp in $prov) {
+                            $Hash.LogQueue.Enqueue(">>> Removing Provisioned Appx Package: $($pp.PackageName)")
+                            Remove-AppxProvisionedPackage -Online -PackageName $pp.PackageName -ErrorAction Stop | Out-Null
+                            $Hash.LogQueue.Enqueue("[+] Provisioned package removed: $($pp.PackageName)")
+                        }
+                    } catch {
+                        $Hash.LogQueue.Enqueue("[!] Could not remove provisioned package: $($_.Exception.Message)")
+                    }
+                }
+
+                foreach ($item in @($Id)) {
+                    if ($Hash.CancelRequested) {
+                        $Hash.LogQueue.Enqueue("[!] Uninstallation cancelled by user.")
+                        break
+                    }
+
+                    if ($item -is [string]) {
+                        $appObj = [PSCustomObject]@{
+                            Id = $item; Name = $item; Manager = $Manager; Source = ''
+                            UninstallCommand = $item; QuietUninstallString = ''; ProductCode = $null
+                            RegistryKeyPath = ''; InstallLocation = ''; Publisher = ''
+                        }
+                    } else {
+                        $appObj = $item
+                    }
+
+                    $targetId   = [string]$appObj.Id
+                    $targetName = if ($appObj.PSObject.Properties['Name'] -and $appObj.Name) { [string]$appObj.Name } else { $targetId }
+                    $mgr        = if ($appObj.PSObject.Properties['Manager'] -and $appObj.Manager) { [string]$appObj.Manager } else { $Manager }
+                    $regPath    = if ($appObj.PSObject.Properties['RegistryKeyPath']) { [string]$appObj.RegistryKeyPath } else { '' }
+                    $src        = if ($appObj.PSObject.Properties['Source']) { [string]$appObj.Source } else { '' }
+                    $isStoreApp = ($src -eq 'msstore') -or ($mgr -eq 'NativeAppx') -or ($targetId -match '_[a-zA-Z0-9]{13}$') -or ($targetId -match '^MSIX\\')
+
+                    $Hash.LogQueue.Enqueue("`r`n=== Uninstalling: $targetName ($mgr) [Mode: $uninstallMode] ===")
+
+                    $plan = @(Build-UninstallPlan -App $appObj -Mode $uninstallMode)
+                    if ($plan.Count -eq 0) {
+                        $Hash.LogQueue.Enqueue("[-] No uninstall method available for '$targetName'.")
+                        $uninstallResults.Add([PSCustomObject]@{
+                            App = $appObj; Name = $targetName; Id = $targetId; Manager = $mgr
+                            Status = 'Failed'; Success = $false; RebootRequired = $false; ExitCode = -1
+                            MethodUsed = 'None'; Message = 'No uninstall command or package ID available.'; BackupFile = $null
+                        })
+                        continue
+                    }
+
+                    $finalSuccess   = $false
+                    $finalReboot    = $false
+                    $finalStatus    = 'Failed'
+                    $finalExitCode  = -1
+                    $finalMethod    = 'None'
+                    $finalMessage   = 'Uninstall did not complete.'
+                    $finalBackup    = $null
+
+                    for ($stepIdx = 0; $stepIdx -lt $plan.Count; $stepIdx++) {
+                        if ($Hash.CancelRequested) {
+                            $finalStatus = 'Cancelled'; $finalMessage = 'Cancelled by user.'; break
+                        }
+                        $step = $plan[$stepIdx]
+                        $finalMethod = $step.Method
+                        $Hash.LogQueue.Enqueue(">>> Step $($stepIdx + 1)/$($plan.Count): $($step.Description)")
+
+                        try {
+                            switch ($step.Method) {
+                                'ForceRemove' {
+                                    $removedAnything = $false
+                                    if (-not [string]::IsNullOrWhiteSpace($regPath) -and (Test-Path -LiteralPath $regPath -ErrorAction SilentlyContinue)) {
+                                        if (-not $sessionBackupDir) { $sessionBackupDir = Get-UninstallBackupDir }
+                                        $bk = Export-RegistryKeyBackup -RegistryPath $regPath -BackupDir $sessionBackupDir
+                                        if ($bk.Success) {
+                                            $finalBackup = $bk.BackupFile
+                                            $Hash.LogQueue.Enqueue("[+] Backed up Uninstall key to: $($bk.BackupFile)")
+                                        }
+                                        Remove-Item -LiteralPath $regPath -Recurse -Force -ErrorAction Stop
+                                        $Hash.LogQueue.Enqueue("[+] Removed Uninstall registry key: $regPath")
+                                        $removedAnything = $true
+                                    }
+                                    if ($isStoreApp) {
+                                        $baseId = ($targetId -replace '^MSIX\\', '' -replace '_[0-9a-zA-Z\.~]+$', '')
+                                        $pkgs = if ($IsAdmin) { @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue) } else { @(Get-AppxPackage -ErrorAction SilentlyContinue) }
+                                        $matchedPkgs = @($pkgs | Where-Object { $_.PackageFullName -eq $targetId -or $_.PackageFamilyName -eq $targetId -or $_.Name -eq $baseId })
+                                        foreach ($pk in $matchedPkgs) {
+                                            if ($IsAdmin) { Remove-AppxPackage -Package $pk.PackageFullName -AllUsers -ErrorAction SilentlyContinue }
+                                            else { Remove-AppxPackage -Package $pk.PackageFullName -ErrorAction SilentlyContinue }
+                                            $removedAnything = $true
+                                        }
+                                        & $removeProvisionedHelper $targetId $targetName
+                                    }
+                                    $finalSuccess  = $true
+                                    $finalStatus   = 'Force Removed'
+                                    $finalExitCode = 0
+                                    $finalMessage  = if ($removedAnything) { 'Broken registry/package entry removed. Ready for leftover cleanup.' } else { 'No registry key remained. Ready for leftover cleanup.' }
+                                }
+                                'Choco' {
+                                    $global:LASTEXITCODE = 0
+                                    & choco uninstall $targetId -y 2>&1 | ForEach-Object { Write-FilteredLog $_ }
+                                    $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+                                    $info = Get-UninstallExitCodeInfo -ExitCode $ec
+                                    $finalExitCode = $ec; $finalSuccess = $info.Success; $finalReboot = $info.RebootRequired
+                                    $finalStatus = $info.Status; $finalMessage = $info.Message
+                                }
+                                { $_ -in @('WingetSilent', 'WingetInteractive') } {
+                                    $global:LASTEXITCODE = 0
+                                    $wArgs = @($step.Arguments)
+                                    & winget @wArgs 2>&1 | ForEach-Object { Write-FilteredLog $_ }
+                                    $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+                                    $info = Get-UninstallExitCodeInfo -ExitCode $ec
+                                    $finalExitCode = $ec; $finalSuccess = $info.Success; $finalReboot = $info.RebootRequired
+                                    $finalStatus = $info.Status; $finalMessage = $info.Message
+                                    if ($finalSuccess -and $isStoreApp) {
+                                        & $removeProvisionedHelper $targetId $targetName
+                                    }
+                                }
+                                { $_ -in @('MsiSilent', 'MsiInteractive') } {
+                                    $Hash.LogQueue.Enqueue("Command: msiexec.exe $($step.Arguments)")
+                                    $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $step.Arguments -Wait -PassThru -ErrorAction Stop
+                                    $ec = [int]$proc.ExitCode
+                                    $info = Get-UninstallExitCodeInfo -ExitCode $ec
+                                    $finalExitCode = $ec; $finalSuccess = $info.Success; $finalReboot = $info.RebootRequired
+                                    $finalStatus = $info.Status; $finalMessage = $info.Message
+                                }
+                                'NativeQuiet' {
+                                    $Hash.LogQueue.Enqueue("Command: $($step.Command)")
+                                    $ec = & $invokeNativeCommand $step.Command $true
+                                    $info = Get-UninstallExitCodeInfo -ExitCode $ec
+                                    $finalExitCode = $ec; $finalSuccess = $info.Success; $finalReboot = $info.RebootRequired
+                                    $finalStatus = $info.Status; $finalMessage = $info.Message
+                                }
+                                'NativeInteractive' {
+                                    $Hash.LogQueue.Enqueue("Command: $($step.Command)")
+                                    $ec = & $invokeNativeCommand $step.Command $false
+                                    $info = Get-UninstallExitCodeInfo -ExitCode $ec
+                                    $finalExitCode = $ec; $finalSuccess = $info.Success; $finalReboot = $info.RebootRequired
+                                    $finalStatus = $info.Status; $finalMessage = $info.Message
+                                }
+                                'NativeAppx' {
+                                    $pkgs = if ($IsAdmin) { @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue) } else { @(Get-AppxPackage -ErrorAction SilentlyContinue) }
+                                    $baseId = ($targetId -replace '^MSIX\\', '' -replace '_[0-9a-zA-Z\.~]+$', '')
+                                    $matchedPkgs = @($pkgs | Where-Object {
+                                        $_.PackageFullName -eq $targetId -or $_.PackageFamilyName -eq $targetId -or $_.Name -eq $baseId -or $_.Name -eq $targetName
+                                    })
+                                    if ($matchedPkgs.Count -eq 0 -and $mgr -eq 'NativeAppx') {
+                                        if ($IsAdmin) { Remove-AppxPackage -Package $targetId -AllUsers -ErrorAction Stop }
+                                        else { Remove-AppxPackage -Package $targetId -ErrorAction Stop }
+                                    } elseif ($matchedPkgs.Count -gt 0) {
+                                        foreach ($pk in $matchedPkgs) {
+                                            $Hash.LogQueue.Enqueue(">>> Removing Appx Package: $($pk.PackageFullName)")
+                                            if ($IsAdmin) { Remove-AppxPackage -Package $pk.PackageFullName -AllUsers -ErrorAction Stop }
+                                            else { Remove-AppxPackage -Package $pk.PackageFullName -ErrorAction Stop }
+                                        }
+                                    } else {
+                                        throw "Matching Appx package not found for '$targetId'."
+                                    }
+                                    & $removeProvisionedHelper $targetId $targetName
+                                    $finalExitCode = 0; $finalSuccess = $true; $finalReboot = $false
+                                    $finalStatus = 'Succeeded'; $finalMessage = 'Appx package removed successfully.'
+                                }
+                            }
+                        } catch {
+                            $finalSuccess = $false; $finalStatus = 'Failed'; $finalExitCode = -1
+                            $finalMessage = $_.Exception.Message
+                            $Hash.LogQueue.Enqueue("[-] Step error: $finalMessage")
+                        }
+
+                        # Post-uninstall verification: if registry key disappeared even with non-zero code (except user cancel), treat as removed
+                        if (-not $finalSuccess -and $finalStatus -ne 'Cancelled' -and -not [string]::IsNullOrWhiteSpace($regPath)) {
+                            if (-not (Test-Path -LiteralPath $regPath -ErrorAction SilentlyContinue)) {
+                                $finalSuccess = $true
+                                $finalStatus  = 'Succeeded'
+                                $finalMessage = "Uninstall registry entry removed (verified after exit code $finalExitCode)."
+                                $Hash.LogQueue.Enqueue("[+] Verified: Uninstall registry key is gone.")
+                            }
+                        }
+
+                        if ($finalSuccess) {
+                            $Hash.LogQueue.Enqueue("[+] $targetName -> $finalStatus ($finalMethod)")
+                            break
+                        }
+                        if ($finalStatus -eq 'Cancelled') {
+                            $Hash.LogQueue.Enqueue("[!] $targetName -> Cancelled by user; skipping fallbacks.")
+                            break
+                        }
+                        if (($stepIdx + 1) -lt $plan.Count) {
+                            $Hash.LogQueue.Enqueue("[!] $($step.Method) failed ($finalMessage). Trying fallback: $($plan[$stepIdx + 1].Description)...")
+                        }
+                    }
+
+                    $uninstallResults.Add([PSCustomObject]@{
+                        App            = $appObj
+                        Name           = $targetName
+                        Id             = $targetId
+                        Manager        = $mgr
+                        Status         = $finalStatus
+                        Success        = $finalSuccess
+                        RebootRequired = $finalReboot
+                        ExitCode       = $finalExitCode
+                        MethodUsed     = $finalMethod
+                        Message        = $finalMessage
+                        BackupFile     = $finalBackup
+                    })
+                }
+                $Hash.Result = @($uninstallResults)
             }
             'Update' {
                 if ($CreateRestore) {
@@ -10208,6 +11344,433 @@ function Start-WingetJob($Action, $Query, $Id, $StatusMsg, $IsAdmin = $false, $C
     if (-not $timer.IsEnabled) { $timer.Start() }
 }
 
+function Show-RunningProcessesDialog {
+    param([object[]]$Processes)
+    if ($null -eq $Processes -or $Processes.Count -eq 0) { return 'Continue' }
+
+    $procXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="Running Applications Detected" Width="700" Height="380" Background="#1E1E1E" Foreground="#D4D4D4" WindowStartupLocation="CenterOwner">
+    <Window.Resources>
+        <Style TargetType="DataGridColumnHeader">
+            <Setter Property="Background" Value="#2D2D30"/>
+            <Setter Property="Foreground" Value="#D4D4D4"/>
+            <Setter Property="BorderBrush" Value="#3F3F46"/>
+            <Setter Property="BorderThickness" Value="0,0,1,1"/>
+            <Setter Property="Padding" Value="5,8"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+    </Window.Resources>
+    <Grid Margin="15">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <TextBlock Text="The following processes appear to belong to the app(s) being uninstalled. Closing them first prevents locked files and failed uninstalls:" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,10"/>
+        <DataGrid Name="ProcGrid" Grid.Row="1" AutoGenerateColumns="False" CanUserAddRows="False" Background="#2D2D30" Foreground="#D4D4D4" BorderBrush="#3F3F46" HeadersVisibility="Column" RowBackground="#2D2D30" AlternatingRowBackground="#252526" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#3F3F46">
+            <DataGrid.Columns>
+                <DataGridCheckBoxColumn Header="Close" Binding="{Binding Selected, UpdateSourceTrigger=PropertyChanged}" Width="60">
+                    <DataGridCheckBoxColumn.ElementStyle>
+                        <Style TargetType="CheckBox"><Setter Property="HorizontalAlignment" Value="Center"/><Setter Property="VerticalAlignment" Value="Center"/></Style>
+                    </DataGridCheckBoxColumn.ElementStyle>
+                </DataGridCheckBoxColumn>
+                <DataGridTextColumn Header="Process" Binding="{Binding ProcessName}" IsReadOnly="True" Width="130"/>
+                <DataGridTextColumn Header="PID" Binding="{Binding Id}" IsReadOnly="True" Width="65"/>
+                <DataGridTextColumn Header="App" Binding="{Binding AppName}" IsReadOnly="True" Width="150"/>
+                <DataGridTextColumn Header="Path" Binding="{Binding Path}" IsReadOnly="True" Width="*"/>
+            </DataGrid.Columns>
+        </DataGrid>
+        <DockPanel Grid.Row="2" Margin="0,15,0,0">
+            <Button Name="ProcCancelBtn" Content="Cancel Uninstall" Width="125" Padding="8" Background="#3F3F46" Foreground="White" BorderThickness="0" Cursor="Hand" DockPanel.Dock="Left"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Name="ProcSkipBtn" Content="Continue Without Closing" Width="175" Padding="8" Margin="0,0,10,0" Background="#3F3F46" Foreground="White" BorderThickness="0" Cursor="Hand"/>
+                <Button Name="ProcCloseBtn" Content="Close Selected &amp; Continue" Width="185" Padding="8" Background="#D97706" Foreground="White" BorderThickness="0" FontWeight="Bold" Cursor="Hand"/>
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</Window>
+"@
+    $pReader = (New-Object System.Xml.XmlNodeReader ([xml]$procXaml))
+    $pWindow = [Windows.Markup.XamlReader]::Load($pReader)
+    $pWindow.Owner = $Window
+
+    $ProcGrid      = $pWindow.FindName("ProcGrid")
+    $ProcCancelBtn = $pWindow.FindName("ProcCancelBtn")
+    $ProcSkipBtn   = $pWindow.FindName("ProcSkipBtn")
+    $ProcCloseBtn  = $pWindow.FindName("ProcCloseBtn")
+
+    $obsProcs = New-Object System.Collections.ObjectModel.ObservableCollection[object]
+    foreach ($pr in $Processes) { $obsProcs.Add($pr) }
+    $ProcGrid.ItemsSource = $obsProcs
+
+    $script:ProcDialogResult = 'Cancel'
+    $ProcCancelBtn.Add_Click({ $script:ProcDialogResult = 'Cancel'; $pWindow.Close() })
+    $ProcSkipBtn.Add_Click({ $script:ProcDialogResult = 'Continue'; $pWindow.Close() })
+    $ProcCloseBtn.Add_Click({
+        $toClose = @($obsProcs | Where-Object { $_.Selected })
+        foreach ($item in $toClose) {
+            try {
+                $procObj = Get-Process -Id $item.Id -ErrorAction Stop
+                $closedGracefully = $false
+                if ($procObj.MainWindowHandle -ne [IntPtr]::Zero) {
+                    $null = $procObj.CloseMainWindow()
+                    $closedGracefully = $procObj.WaitForExit(2500)
+                }
+                if (-not $closedGracefully -and -not $procObj.HasExited) {
+                    Stop-Process -Id $item.Id -Force -ErrorAction Stop
+                    $syncHash.LogQueue.Enqueue("[+] Force-closed process $($item.ProcessName) (PID $($item.Id)).")
+                } else {
+                    $syncHash.LogQueue.Enqueue("[+] Closed process $($item.ProcessName) (PID $($item.Id)) gracefully.")
+                }
+            } catch {
+                $syncHash.LogQueue.Enqueue("[!] Could not close $($item.ProcessName) (PID $($item.Id)): $($_.Exception.Message)")
+            }
+        }
+        $script:ProcDialogResult = 'Continue'
+        $pWindow.Close()
+    })
+
+    $script:InModalDialog = $true
+    try { $pWindow.ShowDialog() | Out-Null } finally { $script:InModalDialog = $false }
+    return $script:ProcDialogResult
+}
+
+function Invoke-StartUninstallWorkflow {
+    param(
+        [object[]]$Targets,
+        [ValidateSet('Silent', 'Interactive', 'Force')]
+        [string]$Mode = 'Silent',
+        [switch]$SkipConfirmation
+    )
+
+    $validTargets = @($Targets | Where-Object { $null -ne $_ })
+    if ($validTargets.Count -eq 0) {
+        [System.Windows.MessageBox]::Show("Please select at least one installed package to uninstall.") | Out-Null
+        return $false
+    }
+
+    # Deduplicate by Manager + Id while keeping full enriched objects
+    $seenKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $uniqueTargets = [System.Collections.Generic.List[psobject]]::new()
+    foreach ($t in $validTargets) {
+        $k = "$([string]$t.Manager)|$([string]$t.Id)"
+        if ($seenKeys.Add($k)) { $uniqueTargets.Add($t) }
+    }
+    $targetList = @($uniqueTargets)
+
+    $removeProvisioned = ($null -ne $RemoveProvisionedAppxCheck -and $RemoveProvisionedAppxCheck.IsChecked -eq $true)
+    $hasStoreApps = @($targetList | Where-Object {
+        ($_.Source -eq 'msstore') -or ($_.Manager -eq 'NativeAppx') -or ($_.Id -match '_[a-zA-Z0-9]{13}$') -or ($_.Id -match '^MSIX\\')
+    }).Count -gt 0
+
+    if (-not $SkipConfirmation) {
+        if ($Mode -eq 'Force') {
+            $promptMsg = if ($targetList.Count -eq 1) {
+                "FORCE UNINSTALL '$($targetList[0].Name)'?`n`nThis bypasses the app's uninstaller, backs up & removes its Windows Uninstall registry entry, and opens the leftover cleaner. Use this only for broken or orphaned entries."
+            } else {
+                "FORCE UNINSTALL $($targetList.Count) selected packages?`n`nThis bypasses their uninstallers, backs up & removes their Windows Uninstall registry entries, and opens the leftover cleaner."
+            }
+            $title = "Confirm Force Uninstall"
+        } elseif ($Mode -eq 'Interactive') {
+            $promptMsg = if ($targetList.Count -eq 1) {
+                "Run the interactive uninstaller for '$($targetList[0].Name)'?"
+            } else {
+                "Run interactive uninstallers for $($targetList.Count) packages?"
+            }
+            $title = "Confirm Interactive Uninstall"
+        } else {
+            $promptMsg = if ($targetList.Count -eq 1) {
+                "Are you sure you want to uninstall '$($targetList[0].Name)'?`n`nWinToolsUI will run silently and automatically fall back to native/MSI/interactive uninstallers if needed."
+            } else {
+                "Are you sure you want to uninstall $($targetList.Count) packages?`n`nWinToolsUI will run silently and automatically fall back to native/MSI/interactive uninstallers if needed."
+            }
+            $title = "Confirm Uninstall"
+        }
+
+        if ($hasStoreApps -and $removeProvisioned -and $isActualAdmin) {
+            $promptMsg += "`n`nNote: Provisioned Appx packages will also be removed so Store apps do not return for new users."
+        }
+
+        $msgResult = [System.Windows.MessageBox]::Show($promptMsg, $title, [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
+        if ($msgResult -ne 'Yes') { return $false }
+    }
+
+    # Pre-uninstall check: detect running processes belonging to the target apps
+    $runningProcs = @(Find-RunningAppProcesses -Apps $targetList)
+    if ($runningProcs.Count -gt 0) {
+        $procAction = Show-RunningProcessesDialog -Processes $runningProcs
+        if ($procAction -eq 'Cancel') { return $false }
+    }
+
+    $statusMsg = if ($targetList.Count -eq 1) {
+        if ($Mode -eq 'Force') { "Force-removing $($targetList[0].Name)..." } else { "Uninstalling $($targetList[0].Name)..." }
+    } else {
+        if ($Mode -eq 'Force') { "Force-removing $($targetList.Count) packages..." } else { "Uninstalling $($targetList.Count) packages... Please wait." }
+    }
+
+    $syncHash.TargetApps = $targetList
+    $createRestore = ($null -ne $CreateRestorePointUpdateCheck -and $CreateRestorePointUpdateCheck.IsChecked -eq $true)
+    $uninstallOpts = @{ Mode = $Mode; RemoveProvisioned = $removeProvisioned }
+    Start-WingetJob -Action "Uninstall" -Query $uninstallOpts -Id $targetList -StatusMsg $statusMsg -CreateRestore $createRestore -IsAdmin $isActualAdmin
+    return $true
+}
+
+function Show-LeftoverCleanupDialog {
+    param([object[]]$TargetApps)
+    if ($null -eq $TargetApps -or $TargetApps.Count -eq 0) { return }
+
+    $StatusText.Text = "Scanning for leftover files, shortcuts, registry keys, and scheduled tasks..."
+    $allLeftovers = [System.Collections.Generic.List[psobject]]::new()
+    $seenKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($app in @($TargetApps)) {
+        if ($null -eq $app) { continue }
+        $mgr     = if ($app.PSObject.Properties['Manager'] -and $app.Manager) { [string]$app.Manager } else { 'Winget' }
+        $pub     = if ($app.PSObject.Properties['Publisher']) { [string]$app.Publisher } else { '' }
+        $instLoc = if ($app.PSObject.Properties['InstallLocation']) { [string]$app.InstallLocation } else { '' }
+        $regKey  = if ($app.PSObject.Properties['RegistryKeyPath']) { [string]$app.RegistryKeyPath } else { '' }
+        $found = @(Get-SafeLeftoverPaths -AppId ([string]$app.Id) -AppName ([string]$app.Name) -Manager $mgr -Publisher $pub -InstallLocation $instLoc -RegistryKeyPath $regKey)
+        foreach ($l in $found) {
+            $k = "$($l.Type)|$($l.Path)|$($l.ValueName)"
+            if ($seenKeys.Add($k)) { $allLeftovers.Add($l) }
+        }
+    }
+
+    if ($allLeftovers.Count -eq 0) {
+        [System.Windows.MessageBox]::Show("No leftover files, shortcuts, registry keys, or scheduled tasks were found.", "Leftover Scan Complete", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+        return
+    }
+
+    $leftoverXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="Cleanup Leftovers" Width="820" Height="490" Background="#1E1E1E" Foreground="#D4D4D4" WindowStartupLocation="CenterOwner">
+    <Window.Resources>
+        <Style TargetType="DataGridColumnHeader">
+            <Setter Property="Background" Value="#2D2D30"/>
+            <Setter Property="Foreground" Value="#D4D4D4"/>
+            <Setter Property="BorderBrush" Value="#3F3F46"/>
+            <Setter Property="BorderThickness" Value="0,0,1,1"/>
+            <Setter Property="Padding" Value="5,8"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+    </Window.Resources>
+    <Grid Margin="15">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0" Margin="0,0,0,10">
+            <TextBlock Text="Potential leftover items were found (unchecked by default for safety). Review carefully before cleaning:" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap"/>
+            <TextBlock Text="Registry keys are automatically exported to .reg backups in %APPDATA%\WinToolsUI\UninstallBackups before deletion." FontSize="11" Foreground="#9CA3AF" Margin="0,3,0,0"/>
+        </StackPanel>
+        <DataGrid Name="LeftoversGrid" Grid.Row="1" AutoGenerateColumns="False" CanUserAddRows="False" SelectionMode="Single" Background="#2D2D30" Foreground="#D4D4D4" BorderBrush="#3F3F46" HeadersVisibility="Column" RowBackground="#2D2D30" AlternatingRowBackground="#252526" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#3F3F46">
+            <DataGrid.Columns>
+                <DataGridCheckBoxColumn Header="Remove" Binding="{Binding Selected, UpdateSourceTrigger=PropertyChanged}" Width="62">
+                    <DataGridCheckBoxColumn.ElementStyle>
+                        <Style TargetType="CheckBox"><Setter Property="HorizontalAlignment" Value="Center"/><Setter Property="VerticalAlignment" Value="Center"/></Style>
+                    </DataGridCheckBoxColumn.ElementStyle>
+                </DataGridCheckBoxColumn>
+                <DataGridTextColumn Header="Confidence" Binding="{Binding Confidence}" IsReadOnly="True" Width="82"/>
+                <DataGridTextColumn Header="Type" Binding="{Binding Type}" IsReadOnly="True" Width="95"/>
+                <DataGridTextColumn Header="Size" Binding="{Binding SizeDisplay}" IsReadOnly="True" Width="75"/>
+                <DataGridTextColumn Header="Path" Binding="{Binding Path}" IsReadOnly="True" Width="*"/>
+                <DataGridTextColumn Header="Value" Binding="{Binding ValueName}" IsReadOnly="True" Width="110"/>
+            </DataGrid.Columns>
+        </DataGrid>
+        <CheckBox Name="UseRecycleBinCheck" Grid.Row="2" Content="Move files &amp; folders to Recycle Bin instead of permanently deleting (recommended)" IsChecked="True" Foreground="#D4D4D4" Margin="0,10,0,0"/>
+        <DockPanel Grid.Row="3" Margin="0,12,0,0">
+            <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
+                <Button Name="SelectHighConfBtn" Content="Select High Confidence" Width="155" Padding="8" Margin="0,0,8,0" Background="#2563EB" Foreground="White" BorderThickness="0" Cursor="Hand"/>
+                <Button Name="SelectAllLeftoversBtn" Content="Select All" Width="85" Padding="8" Margin="0,0,8,0" Background="#3F3F46" Foreground="White" BorderThickness="0" Cursor="Hand"/>
+                <Button Name="OpenLeftoverLocBtn" Content="Open Location" Width="105" Padding="8" Background="#3F3F46" Foreground="White" BorderThickness="0" Cursor="Hand"/>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Name="SkipBtn" Content="Skip" Width="75" Padding="8" Margin="0,0,10,0" Background="#3F3F46" Foreground="White" BorderThickness="0" Cursor="Hand"/>
+                <Button Name="DeleteBtn" Content="Clean Selected" Width="130" Padding="8" Background="#DC2626" Foreground="White" BorderThickness="0" FontWeight="Bold" Cursor="Hand"/>
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</Window>
+"@
+    $lReader = (New-Object System.Xml.XmlNodeReader ([xml]$leftoverXaml))
+    $lWindow = [Windows.Markup.XamlReader]::Load($lReader)
+    $lWindow.Owner = $Window
+
+    $LeftoversGrid         = $lWindow.FindName("LeftoversGrid")
+    $UseRecycleBinCheck    = $lWindow.FindName("UseRecycleBinCheck")
+    $SelectHighConfBtn     = $lWindow.FindName("SelectHighConfBtn")
+    $SelectAllLeftoversBtn = $lWindow.FindName("SelectAllLeftoversBtn")
+    $OpenLeftoverLocBtn    = $lWindow.FindName("OpenLeftoverLocBtn")
+    $SkipBtn               = $lWindow.FindName("SkipBtn")
+    $DeleteBtn             = $lWindow.FindName("DeleteBtn")
+
+    $obsLeftovers = New-Object System.Collections.ObjectModel.ObservableCollection[object]
+    foreach ($l in $allLeftovers) { $obsLeftovers.Add($l) }
+    $LeftoversGrid.ItemsSource = $obsLeftovers
+
+    $SelectHighConfBtn.Add_Click({
+        foreach ($item in $obsLeftovers) { $item.Selected = ($item.Confidence -eq 'High') }
+        $LeftoversGrid.Items.Refresh()
+    })
+    $SelectAllLeftoversBtn.Add_Click({
+        foreach ($item in $obsLeftovers) { $item.Selected = $true }
+        $LeftoversGrid.Items.Refresh()
+    })
+    $OpenLeftoverLocBtn.Add_Click({
+        $sel = $LeftoversGrid.SelectedItem
+        if ($null -eq $sel) { return }
+        if ($sel.Type -eq 'Folder' -and (Test-Path -LiteralPath $sel.Path)) {
+            Start-Process explorer.exe -ArgumentList "`"$($sel.Path)`""
+        } elseif ($sel.Type -eq 'Shortcut' -and (Test-Path -LiteralPath $sel.Path)) {
+            Start-Process explorer.exe -ArgumentList "/select,`"$($sel.Path)`""
+        } else {
+            Set-Clipboard -Value $sel.Path
+            [System.Windows.MessageBox]::Show("Copied path to clipboard:`n$($sel.Path)", "Path Copied", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+        }
+    })
+    $SkipBtn.Add_Click({ $lWindow.Close() })
+    $DeleteBtn.Add_Click({
+        $selectedItems = @($obsLeftovers | Where-Object { $_.Selected })
+        if ($selectedItems.Count -eq 0) {
+            $lWindow.Close()
+            return
+        }
+        $useRecycle = ($UseRecycleBinCheck.IsChecked -eq $true)
+        $actionDesc = if ($useRecycle) { "clean $($selectedItems.Count) selected leftover item(s) (files to Recycle Bin, registry keys backed up to .reg)?" } else { "PERMANENTLY DELETE $($selectedItems.Count) selected leftover item(s)? Files cannot be recovered from the Recycle Bin." }
+        $confirm = [System.Windows.MessageBox]::Show("Proceed to $actionDesc", "Confirm Leftover Cleanup", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
+        if ($confirm -ne 'Yes') { return }
+
+        $backupDir = Get-UninstallBackupDir
+        $cleaned = 0; $failed = 0
+        foreach ($item in $selectedItems) {
+            $resClean = Remove-LeftoverItemSafe -Item $item -UseRecycleBin $useRecycle -BackupDir $backupDir
+            if ($resClean.Success) {
+                $cleaned++
+                $syncHash.LogQueue.Enqueue("[+] Cleaned ($($item.Type)): $($item.Path) -> $($resClean.Message)")
+            } else {
+                $failed++
+                $syncHash.LogQueue.Enqueue("[-] Failed to clean ($($item.Type)) $($item.Path): $($resClean.Message)")
+            }
+        }
+        $StatusText.Text = "Leftover cleanup finished: $cleaned cleaned, $failed failed."
+        $lWindow.Close()
+    })
+
+    $script:InModalDialog = $true
+    try { $lWindow.ShowDialog() | Out-Null } finally { $script:InModalDialog = $false }
+}
+
+function Show-UninstallSummaryDialog {
+    param([object[]]$Results)
+    $list = @($Results | Where-Object { $null -ne $_ })
+    if ($list.Count -eq 0) { return 'Closed' }
+
+    $succeededApps = @($list | Where-Object { $_.Success } | ForEach-Object { $_.App })
+    $failedApps    = @($list | Where-Object { -not $_.Success -and $_.Status -ne 'Cancelled' } | ForEach-Object { $_.App })
+    $rebootNeeded  = @($list | Where-Object { $_.RebootRequired }).Count -gt 0
+
+    $summaryXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="Uninstall Summary" Width="780" Height="440" Background="#1E1E1E" Foreground="#D4D4D4" WindowStartupLocation="CenterOwner">
+    <Window.Resources>
+        <Style TargetType="DataGridColumnHeader">
+            <Setter Property="Background" Value="#2D2D30"/>
+            <Setter Property="Foreground" Value="#D4D4D4"/>
+            <Setter Property="BorderBrush" Value="#3F3F46"/>
+            <Setter Property="BorderThickness" Value="0,0,1,1"/>
+            <Setter Property="Padding" Value="5,8"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+    </Window.Resources>
+    <Grid Margin="15">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <TextBlock Name="SummaryHeaderText" Grid.Row="0" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,8"/>
+        <Border Name="RebootBanner" Grid.Row="1" Background="#4A3B1F" BorderBrush="#F0B429" BorderThickness="1" CornerRadius="4" Padding="8,6" Margin="0,0,0,10" Visibility="Collapsed">
+            <TextBlock Text="One or more apps require a system restart (exit code 3010/1641) to finish removing locked files." Foreground="#FCD34D" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        </Border>
+        <DataGrid Name="SummaryGrid" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False" Background="#2D2D30" Foreground="#D4D4D4" BorderBrush="#3F3F46" HeadersVisibility="Column" RowBackground="#2D2D30" AlternatingRowBackground="#252526" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#3F3F46">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Application" Binding="{Binding Name}" Width="180"/>
+                <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="115"/>
+                <DataGridTextColumn Header="Method" Binding="{Binding MethodUsed}" Width="125"/>
+                <DataGridTextColumn Header="Exit" Binding="{Binding ExitCode}" Width="55"/>
+                <DataGridTextColumn Header="Details" Binding="{Binding Message}" Width="*"/>
+            </DataGrid.Columns>
+        </DataGrid>
+        <DockPanel Grid.Row="3" Margin="0,14,0,0">
+            <Button Name="ForceRemoveFailedBtn" Content="Force Remove Failed" Padding="10,8" Background="#DC2626" Foreground="White" BorderThickness="0" FontWeight="Bold" Cursor="Hand" DockPanel.Dock="Left" Visibility="Collapsed"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Name="CleanLeftoversBtn" Content="Scan &amp; Clean Leftovers" Padding="12,8" Margin="0,0,10,0" Background="#2563EB" Foreground="White" BorderThickness="0" FontWeight="Bold" Cursor="Hand"/>
+                <Button Name="CloseSummaryBtn" Content="Close" Width="90" Padding="8" Background="#3F3F46" Foreground="White" BorderThickness="0" Cursor="Hand"/>
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</Window>
+"@
+    $sReader = (New-Object System.Xml.XmlNodeReader ([xml]$summaryXaml))
+    $sWindow = [Windows.Markup.XamlReader]::Load($sReader)
+    $sWindow.Owner = $Window
+
+    $SummaryHeaderText    = $sWindow.FindName("SummaryHeaderText")
+    $RebootBanner         = $sWindow.FindName("RebootBanner")
+    $SummaryGrid          = $sWindow.FindName("SummaryGrid")
+    $ForceRemoveFailedBtn = $sWindow.FindName("ForceRemoveFailedBtn")
+    $CleanLeftoversBtn    = $sWindow.FindName("CleanLeftoversBtn")
+    $CloseSummaryBtn      = $sWindow.FindName("CloseSummaryBtn")
+
+    $SummaryHeaderText.Text = "Uninstall Results: $($succeededApps.Count) succeeded, $($failedApps.Count) failed (out of $($list.Count) total)."
+    if ($rebootNeeded) { $RebootBanner.Visibility = 'Visible' }
+
+    $obsRes = New-Object System.Collections.ObjectModel.ObservableCollection[object]
+    foreach ($r in $list) { $obsRes.Add($r) }
+    $SummaryGrid.ItemsSource = $obsRes
+
+    if ($succeededApps.Count -gt 0) {
+        $CleanLeftoversBtn.Content = "Scan & Clean Leftovers ($($succeededApps.Count))"
+        $CleanLeftoversBtn.IsEnabled = $true
+    } else {
+        $CleanLeftoversBtn.Content = "No Succeeded Apps to Scan"
+        $CleanLeftoversBtn.IsEnabled = $false
+    }
+
+    if ($failedApps.Count -gt 0) {
+        $ForceRemoveFailedBtn.Content = "Force Remove Failed ($($failedApps.Count))"
+        $ForceRemoveFailedBtn.Visibility = 'Visible'
+    }
+
+    $script:SummaryNextAction = 'Closed'
+    $CleanLeftoversBtn.Add_Click({
+        $script:SummaryNextAction = 'CleanLeftovers'
+        $sWindow.Close()
+    })
+    $ForceRemoveFailedBtn.Add_Click({
+        $script:SummaryNextAction = 'ForceRemoveFailed'
+        $sWindow.Close()
+    })
+    $CloseSummaryBtn.Add_Click({
+        $script:SummaryNextAction = 'Closed'
+        $sWindow.Close()
+    })
+
+    $script:InModalDialog = $true
+    try { $sWindow.ShowDialog() | Out-Null } finally { $script:InModalDialog = $false }
+
+    if ($script:SummaryNextAction -eq 'CleanLeftovers') {
+        Show-LeftoverCleanupDialog -TargetApps $succeededApps
+        return 'Cleaned'
+    }
+    if ($script:SummaryNextAction -eq 'ForceRemoveFailed') {
+        $started = Invoke-StartUninstallWorkflow -Targets $failedApps -Mode 'Force'
+        if ($started) { return 'StartedForceUninstall' }
+    }
+    return 'Closed'
+}
+
 # 6. Setup the UI Timer to check job status
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(200)
@@ -10302,101 +11865,20 @@ $timer.Add_Tick({
                     foreach ($chk in $TemplateCheckboxes) { $chk.IsChecked = $false }
                 }
                 'Uninstall' {
-                    $StatusText.Text = "Uninstallation finished. Scanning for leftovers..."
+                    $uninstallResList = @($res | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Status'] })
+                    $okCount = @($uninstallResList | Where-Object { $_.Success }).Count
+                    $failCount = @($uninstallResList | Where-Object { -not $_.Success }).Count
+                    $StatusText.Text = "Uninstallation finished: $okCount succeeded, $failCount failed."
 
-                    $allLeftovers = [System.Collections.Generic.List[psobject]]::new()
-                    if ($targetApps) {
-                        foreach ($app in $targetApps) {
-                            $mgr = if ($app.PSObject.Properties['Manager']) { $app.Manager } else { "Winget" }
-                            $leftovers = Get-SafeLeftoverPaths -AppId $app.Id -AppName $app.Name -Manager $mgr
-                            foreach ($l in $leftovers) { $allLeftovers.Add($l) }
-                        }
-                    }
-
-                    if ($allLeftovers.Count -gt 0) {
-                        $leftoverXaml = @"
-                        <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="Cleanup Leftovers" Width="680" Height="420" Background="#1E1E1E" Foreground="#D4D4D4" WindowStartupLocation="CenterOwner">
-                            <Window.Resources>
-                                <Style TargetType="DataGridColumnHeader">
-                                    <Setter Property="Background" Value="#2D2D30"/>
-                                    <Setter Property="Foreground" Value="#D4D4D4"/>
-                                    <Setter Property="BorderBrush" Value="#3F3F46"/>
-                                    <Setter Property="BorderThickness" Value="0,0,1,1"/>
-                                    <Setter Property="Padding" Value="5,8"/>
-                                    <Setter Property="FontWeight" Value="SemiBold"/>
-                                </Style>
-                            </Window.Resources>
-                            <Grid Margin="15">
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="*"/>
-                                    <RowDefinition Height="Auto"/>
-                                </Grid.RowDefinitions>
-                                <TextBlock Text="Potential leftover folders and registry keys were found (unchecked by default for safety). Review carefully before permanently deleting:" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,10"/>
-                                <DataGrid Name="LeftoversGrid" Grid.Row="1" AutoGenerateColumns="False" CanUserAddRows="False" Background="#2D2D30" Foreground="#D4D4D4" BorderBrush="#3F3F46" HeadersVisibility="Column" RowBackground="#2D2D30" AlternatingRowBackground="#252526" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#3F3F46">
-                                    <DataGrid.Columns>
-                                        <DataGridCheckBoxColumn Header="Remove" Binding="{Binding Selected, UpdateSourceTrigger=PropertyChanged}" Width="70">
-                                            <DataGridCheckBoxColumn.ElementStyle>
-                                                <Style TargetType="CheckBox"><Setter Property="HorizontalAlignment" Value="Center"/><Setter Property="VerticalAlignment" Value="Center"/></Style>
-                                            </DataGridCheckBoxColumn.ElementStyle>
-                                        </DataGridCheckBoxColumn>
-                                        <DataGridTextColumn Header="Type" Binding="{Binding Type}" IsReadOnly="True" Width="80"/>
-                                        <DataGridTextColumn Header="Path" Binding="{Binding Path}" IsReadOnly="True" Width="*"/>
-                                    </DataGrid.Columns>
-                                </DataGrid>
-                                <DockPanel Grid.Row="2" Margin="0,15,0,0">
-                                    <Button Name="SelectAllLeftoversBtn" Content="Select All" Width="95" Padding="8" Background="#3F3F46" Foreground="White" BorderThickness="0" Cursor="Hand" DockPanel.Dock="Left"/>
-                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                                        <Button Name="SkipBtn" Content="Skip" Width="80" Padding="8" Margin="0,0,10,0" Background="#3F3F46" Foreground="White" BorderThickness="0" Cursor="Hand"/>
-                                        <Button Name="DeleteBtn" Content="Delete Selected" Width="140" Padding="8" Background="#FF4444" Foreground="White" BorderThickness="0" FontWeight="Bold" Cursor="Hand"/>
-                                    </StackPanel>
-                                </DockPanel>
-                            </Grid>
-                        </Window>
-"@
-                        $lReader = (New-Object System.Xml.XmlNodeReader ([xml]$leftoverXaml))
-                        $lWindow = [Windows.Markup.XamlReader]::Load($lReader)
-                        $lWindow.Owner = $Window
-
-                        $LeftoversGrid = $lWindow.FindName("LeftoversGrid")
-                        $SelectAllLeftoversBtn = $lWindow.FindName("SelectAllLeftoversBtn")
-                        $SkipBtn = $lWindow.FindName("SkipBtn")
-                        $DeleteBtn = $lWindow.FindName("DeleteBtn")
-
-                        $obsLeftovers = New-Object System.Collections.ObjectModel.ObservableCollection[object]
-                        foreach ($l in $allLeftovers) { $obsLeftovers.Add($l) }
-                        $LeftoversGrid.ItemsSource = $obsLeftovers
-
-                        $SelectAllLeftoversBtn.Add_Click({
-                            foreach ($item in $obsLeftovers) { $item.Selected = $true }
-                            $LeftoversGrid.Items.Refresh()
-                        })
-                        $SkipBtn.Add_Click({ $lWindow.Close() })
-                        $DeleteBtn.Add_Click({
-                            $selectedItems = @($obsLeftovers | Where-Object { $_.Selected })
-                            if ($selectedItems.Count -eq 0) {
-                                $lWindow.Close()
-                                return
-                            }
-                            $confirm = [System.Windows.MessageBox]::Show("Permanently delete $($selectedItems.Count) selected leftover item(s)? This cannot be undone.", "Confirm Permanent Delete", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
-                            if ($confirm -ne 'Yes') { return }
-                            foreach ($item in $selectedItems) {
-                                try {
-                                    Remove-Item -LiteralPath $item.Path -Recurse -Force -ErrorAction Stop
-                                    $syncHash.LogQueue.Enqueue("[+] Removed leftover: $($item.Path)")
-                                } catch {
-                                    $syncHash.LogQueue.Enqueue("[-] Failed to remove $($item.Path): $($_.Exception.Message)")
-                                }
-                            }
-                            $lWindow.Close()
-                        })
-
-                        $script:InModalDialog = $true
-                        try { $lWindow.ShowDialog() | Out-Null } finally { $script:InModalDialog = $false }
+                    $summaryAction = 'Closed'
+                    if ($uninstallResList.Count -gt 0) {
+                        $summaryAction = Show-UninstallSummaryDialog -Results $uninstallResList
                     }
 
                     $syncHash.TargetApps = $null
-                    Start-WingetJob -Action "Installed" -Query "" -Id "" -StatusMsg "Refreshing installed packages..."
+                    if ($summaryAction -ne 'StartedForceUninstall') {
+                        Start-WingetJob -Action "Installed" -Query "" -Id "" -StatusMsg "Refreshing installed packages..."
+                    }
                 }
                 'Update' {
                     $StatusText.Text = "Update finished."
@@ -11006,27 +12488,7 @@ $HoldToggleBtn.Add_Click({
 
 $UninstallBtn.Add_Click({
     $finalSelection = @(Get-SelectedInstalledApps)
-
-    if ($finalSelection.Count -gt 0) {
-        $targets = @($finalSelection | Select-Object -Unique Id, Manager, Name, UninstallCommand)
-        if ($targets.Count -eq 1) {
-            $msg = "Uninstalling $($targets[0].Name)..."
-            $promptMsg = "Are you sure you want to uninstall $($targets[0].Name)?"
-        } else {
-            $msg = "Uninstalling $($targets.Count) packages... Please wait."
-            $promptMsg = "Are you sure you want to uninstall $($targets.Count) packages?"
-        }
-
-        $msgResult = [System.Windows.MessageBox]::Show($promptMsg, "Confirm Uninstall", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
-
-        if ($msgResult -eq 'Yes') {
-            $syncHash.TargetApps = $finalSelection
-            $createRestore = $CreateRestorePointUpdateCheck.IsChecked -eq $true
-            Start-WingetJob -Action "Uninstall" -Query "" -Id $targets -StatusMsg $msg -CreateRestore $createRestore -IsAdmin $isActualAdmin
-        }
-    } else {
-        [System.Windows.MessageBox]::Show("Please select at least one installed package to uninstall.")
-    }
+    Invoke-StartUninstallWorkflow -Targets $finalSelection -Mode 'Silent' | Out-Null
 })
 
 $UpdateBtn.Add_Click({
@@ -11131,20 +12593,23 @@ $InstalledMenuCopyId.Add_Click({ &$copyIdAction $InstalledGrid })
 $WindowsAppsMenuCopyId.Add_Click({ &$copyIdAction $WindowsAppsGrid })
 
 $uninstallContextAction = {
-    param($GridControl)
-    $sel = $GridControl.SelectedItem
-    if ($sel -ne $null) {
-        $targets = @($sel | Select-Object Id, Manager, Name, UninstallCommand)
-        $msgResult = [System.Windows.MessageBox]::Show("Are you sure you want to uninstall $($sel.Name)?", "Confirm Uninstall", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
-        if ($msgResult -eq 'Yes') {
-            $syncHash.TargetApps = @($sel)
-            $createRestore = $CreateRestorePointUpdateCheck.IsChecked -eq $true
-            Start-WingetJob -Action "Uninstall" -Query "" -Id $targets -StatusMsg "Uninstalling $($sel.Name)..." -CreateRestore $createRestore -IsAdmin $isActualAdmin
-        }
+    param($GridControl, [string]$Mode = 'Silent')
+    $items = @()
+    if ($GridControl.SelectedItems -and $GridControl.SelectedItems.Count -gt 0) {
+        $items = @($GridControl.SelectedItems)
+    } elseif ($null -ne $GridControl.SelectedItem) {
+        $items = @($GridControl.SelectedItem)
+    }
+    if ($items.Count -gt 0) {
+        Invoke-StartUninstallWorkflow -Targets $items -Mode $Mode | Out-Null
     }
 }
-$InstalledMenuUninstall.Add_Click({ &$uninstallContextAction $InstalledGrid })
-$WindowsAppsMenuUninstall.Add_Click({ &$uninstallContextAction $WindowsAppsGrid })
+$InstalledMenuUninstall.Add_Click({ &$uninstallContextAction $InstalledGrid 'Silent' })
+$InstalledMenuUninstallInteractive.Add_Click({ &$uninstallContextAction $InstalledGrid 'Interactive' })
+$InstalledMenuForceUninstall.Add_Click({ &$uninstallContextAction $InstalledGrid 'Force' })
+$WindowsAppsMenuUninstall.Add_Click({ &$uninstallContextAction $WindowsAppsGrid 'Silent' })
+$WindowsAppsMenuUninstallInteractive.Add_Click({ &$uninstallContextAction $WindowsAppsGrid 'Interactive' })
+$WindowsAppsMenuForceUninstall.Add_Click({ &$uninstallContextAction $WindowsAppsGrid 'Force' })
 
 # --- Utility Button Event Handlers ---
 $UtilSysScanBtn.Add_Click({

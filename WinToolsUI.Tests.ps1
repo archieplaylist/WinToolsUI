@@ -59,6 +59,9 @@ Assert-Test "WPF XAML parses cleanly and contains all Optimize tab controls" {
         'OptimizeSettingsScroll','OptimizeSettingsPanel','OptimizePendingLabel',
         'CreateRestorePointOptimizeCheck','DiscardOptimizeBtn','RefreshOptimizeBtn','ApplyOptimizeBtn',
         'InstalledFilterCombo','SyncNativePinCheck','HoldToggleBtn','InstalledMenuHoldToggle','WindowsAppsMenuHoldToggle',
+        'InstalledMenuUninstall','InstalledMenuUninstallInteractive','InstalledMenuForceUninstall',
+        'WindowsAppsMenuUninstall','WindowsAppsMenuUninstallInteractive','WindowsAppsMenuForceUninstall',
+        'RemoveProvisionedAppxCheck',
         'UtilWslRefreshBtn','WslStatusBadge','WslFeatureStatusText','WslInstalledSummaryText',
         'UtilWslSetupBtn','UtilWslUpdateBtn','UtilWslShutdownBtn','UtilWslConfigBtn','UtilWslDisableBtn',
         'UtilWslDistroCombo','UtilWslInstallDistroBtn','UtilWslInstalledCombo','UtilWslUnregisterBtn'
@@ -519,6 +522,172 @@ foo=bar
         )
     } finally {
         if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# 14. Robust Uninstaller Feature Tests
+Assert-Test "Test-SafeInstallLocation allows valid app folders and blocks system/root/shared paths" {
+    $good1 = Test-SafeInstallLocation -Path 'C:\Program Files\AcmeApp'
+    $good2 = Test-SafeInstallLocation -Path 'D:\Apps\MyTool\'
+    $bad1  = Test-SafeInstallLocation -Path 'C:\'
+    $bad2  = Test-SafeInstallLocation -Path 'C:\Program Files'
+    $bad3  = Test-SafeInstallLocation -Path 'C:\Windows\System32'
+    $bad4  = Test-SafeInstallLocation -Path 'C:\Program Files\Common Files'
+    $bad5  = Test-SafeInstallLocation -Path $env:LOCALAPPDATA
+    return ($good1 -and $good2 -and (-not $bad1) -and (-not $bad2) -and (-not $bad3) -and (-not $bad4) -and (-not $bad5))
+}
+
+Assert-Test "Merge-InstalledAppsWithRegistry enriches Winget apps and appends unmatched Registry-only apps" {
+    $wingetApps = @(
+        [PSCustomObject]@{ Name = 'Acme Tool'; Id = 'Acme.Tool'; Version = '1.0'; Extra = ''; Source = 'winget'; HasUpdate = $false; Manager = 'Winget'; UninstallCommand = $null }
+        [PSCustomObject]@{ Name = 'MSI App'; Id = 'ARP\Machine\X64\{11111111-2222-3333-4444-555555555555}'; Version = '2.0'; Extra = ''; Source = ''; HasUpdate = $false; Manager = 'Winget'; UninstallCommand = $null }
+    )
+    $regEntries = @(
+        [PSCustomObject]@{
+            Name = 'Acme Tool'; KeyName = 'AcmeTool_is1'; RegistryKeyPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AcmeTool_is1'
+            Version = '1.0'; Publisher = 'Acme Corp'; InstallLocation = 'C:\Program Files\AcmeTool'
+            UninstallString = '"C:\Program Files\AcmeTool\unins000.exe"'; QuietUninstallString = '"C:\Program Files\AcmeTool\unins000.exe" /VERYSILENT'
+            WindowsInstaller = $false; ProductCode = $null; EstimatedSizeKB = 12000
+        }
+        [PSCustomObject]@{
+            Name = 'MSI App'; KeyName = '{11111111-2222-3333-4444-555555555555}'; RegistryKeyPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{11111111-2222-3333-4444-555555555555}'
+            Version = '2.0'; Publisher = 'Contoso'; InstallLocation = 'C:\Program Files\MsiApp'
+            UninstallString = 'MsiExec.exe /X{11111111-2222-3333-4444-555555555555}'; QuietUninstallString = ''
+            WindowsInstaller = $true; ProductCode = '{11111111-2222-3333-4444-555555555555}'; EstimatedSizeKB = 5000
+        }
+        [PSCustomObject]@{
+            Name = 'Legacy Utility'; KeyName = 'LegacyUtil'; RegistryKeyPath = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LegacyUtil'
+            Version = '0.9'; Publisher = 'OldDev'; InstallLocation = 'C:\Tools\LegacyUtil'
+            UninstallString = '"C:\Tools\LegacyUtil\uninstall.exe"'; QuietUninstallString = ''
+            WindowsInstaller = $false; ProductCode = $null; EstimatedSizeKB = 800
+        }
+    )
+    $merged = @(Merge-InstalledAppsWithRegistry -Apps $wingetApps -RegistryEntries $regEntries)
+    $acme   = $merged | Where-Object { $_.Name -eq 'Acme Tool' } | Select-Object -First 1
+    $msi    = $merged | Where-Object { $_.Name -eq 'MSI App' } | Select-Object -First 1
+    $legacy = $merged | Where-Object { $_.Name -eq 'Legacy Utility' } | Select-Object -First 1
+    return (
+        $merged.Count -eq 3 -and
+        $acme.InstallLocation -eq 'C:\Program Files\AcmeTool' -and
+        $acme.QuietUninstallString -match '/VERYSILENT' -and
+        $msi.ProductCode -eq '{11111111-2222-3333-4444-555555555555}' -and
+        $legacy.Manager -eq 'Native' -and
+        $legacy.Source -eq 'Registry (Native)'
+    )
+}
+
+Assert-Test "Get-UninstallExitCodeInfo classifies 0, 3010, 1641, 1605, 1602, 1223, and failures accurately" {
+    $c0    = Get-UninstallExitCodeInfo -ExitCode 0
+    $c3010 = Get-UninstallExitCodeInfo -ExitCode 3010
+    $c1641 = Get-UninstallExitCodeInfo -ExitCode 1641
+    $c1605 = Get-UninstallExitCodeInfo -ExitCode 1605
+    $c1602 = Get-UninstallExitCodeInfo -ExitCode 1602
+    $c1223 = Get-UninstallExitCodeInfo -ExitCode 1223
+    $cFail = Get-UninstallExitCodeInfo -ExitCode 1603
+    return (
+        ($c0.Success -and -not $c0.RebootRequired -and $c0.Status -eq 'Succeeded') -and
+        ($c3010.Success -and $c3010.RebootRequired -and $c3010.Status -eq 'Reboot Required') -and
+        ($c1641.Success -and $c1641.RebootRequired) -and
+        ($c1605.Success -and $c1605.Status -eq 'Already Removed') -and
+        ((-not $c1602.Success) -and $c1602.Status -eq 'Cancelled') -and
+        ((-not $c1223.Success) -and $c1223.Status -eq 'Cancelled') -and
+        ((-not $cFail.Success) -and $cFail.Status -eq 'Failed')
+    )
+}
+
+Assert-Test "Build-UninstallPlan builds Silent fallback chain, Interactive plan, Store fallback, and Force plan" {
+    $desktopApp = [PSCustomObject]@{
+        Id = 'Acme.Tool'; Name = 'Acme Tool'; Manager = 'Winget'; Source = 'winget'
+        ProductCode = '{11111111-2222-3333-4444-555555555555}'
+        QuietUninstallString = '"C:\Program Files\AcmeTool\unins000.exe" /SILENT'
+        UninstallCommand = '"C:\Program Files\AcmeTool\unins000.exe"'
+    }
+    $silentPlan = @(Build-UninstallPlan -App $desktopApp -Mode 'Silent')
+    $interPlan  = @(Build-UninstallPlan -App $desktopApp -Mode 'Interactive')
+    $forcePlan  = @(Build-UninstallPlan -App $desktopApp -Mode 'Force')
+
+    $storeApp = [PSCustomObject]@{
+        Id = 'Microsoft.WindowsCalculator_8wekyb3d8bbwe'; Name = 'Calculator'; Manager = 'Winget'; Source = 'msstore'
+        ProductCode = $null; QuietUninstallString = ''; UninstallCommand = ''
+    }
+    $storePlan = @(Build-UninstallPlan -App $storeApp -Mode 'Silent')
+
+    return (
+        ($silentPlan.Count -eq 4 -and $silentPlan[0].Method -eq 'WingetSilent' -and $silentPlan[1].Method -eq 'MsiSilent' -and $silentPlan[2].Method -eq 'NativeQuiet' -and $silentPlan[3].Method -eq 'NativeInteractive') -and
+        ($interPlan[0].Method -eq 'WingetInteractive' -and ($interPlan[0].Arguments -contains '--interactive') -and -not ($interPlan[0].Arguments -contains '--disable-interactivity')) -and
+        ($forcePlan.Count -eq 1 -and $forcePlan[0].Method -eq 'ForceRemove') -and
+        ($storePlan.Count -eq 2 -and $storePlan[0].Method -eq 'WingetSilent' -and $storePlan[1].Method -eq 'NativeAppx')
+    )
+}
+
+Assert-Test "Find-RunningAppProcesses matches by InstallLocation and ignores system processes" {
+    $apps = @(
+        [PSCustomObject]@{ Name = 'Acme Tool'; InstallLocation = 'C:\Program Files\AcmeTool'; UninstallCommand = '"C:\Program Files\AcmeTool\unins000.exe"' }
+    )
+    $fakeProcs = @(
+        [PSCustomObject]@{ Id = 1001; ProcessName = 'acme'; Path = 'C:\Program Files\AcmeTool\acme.exe'; MainWindowTitle = 'Acme' }
+        [PSCustomObject]@{ Id = 1002; ProcessName = 'explorer'; Path = 'C:\Windows\explorer.exe'; MainWindowTitle = '' }
+        [PSCustomObject]@{ Id = 1003; ProcessName = 'unins000'; Path = 'C:\Program Files\AcmeTool\unins000.exe'; MainWindowTitle = '' }
+    )
+    $found = @(Find-RunningAppProcesses -Apps $apps -ProcessList $fakeProcs)
+    return ($found.Count -eq 1 -and $found[0].Id -eq 1001 -and $found[0].ProcessName -eq 'acme')
+}
+
+Assert-Test "Get-SafeLeftoverPaths detects High confidence InstallLocation, Publisher\App, Shortcut, ScheduledTask, and Medium folders" {
+    $tmpRoot = Join-Path $env:TEMP ("wintoolsui_leftover_test_" + [Guid]::NewGuid().ToString('N'))
+    try {
+        $instDir   = Join-Path $tmpRoot 'Apps\AcmeWidget'
+        $baseDir   = Join-Path $tmpRoot 'LocalAppData'
+        $pubAppDir = Join-Path $baseDir 'AcmeCorp\AcmeWidget'
+        $medDir    = Join-Path $baseDir 'AcmeWidget'
+        $scDir     = Join-Path $tmpRoot 'Shortcuts'
+        New-Item -ItemType Directory -Path $instDir, $pubAppDir, $medDir, $scDir -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $instDir 'app.dat'), 'hello world')
+
+        # Create a real .lnk shortcut pointing into InstallLocation
+        $wsh = New-Object -ComObject WScript.Shell
+        try {
+            $lnk = $wsh.CreateShortcut((Join-Path $scDir 'AcmeWidget.lnk'))
+            $lnk.TargetPath = (Join-Path $instDir 'app.dat')
+            $lnk.Save()
+        } finally {
+            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wsh)
+        }
+
+        $fakeTasks = @(
+            [PSCustomObject]@{ TaskPath = '\AcmeWidgetUpdater'; ExecutePaths = @((Join-Path $instDir 'updater.exe')) }
+            [PSCustomObject]@{ TaskPath = '\OtherTask'; ExecutePaths = @('C:\Windows\System32\notepad.exe') }
+        )
+
+        $res = @(Get-SafeLeftoverPaths `
+            -AppId 'AcmeCorp.AcmeWidget' `
+            -AppName 'AcmeWidget' `
+            -Manager 'Winget' `
+            -Publisher 'AcmeCorp' `
+            -InstallLocation $instDir `
+            -BaseDirs @($baseDir) `
+            -RegBases @() `
+            -IncludeShortcuts $true `
+            -IncludeRunKeys $false `
+            -IncludeScheduledTasks $true `
+            -ShortcutDirs @($scDir) `
+            -ScheduledTaskList $fakeTasks)
+
+        $hasInst = @($res | Where-Object { $_.Confidence -eq 'High' -and $_.Type -eq 'Folder' -and $_.Path -eq $instDir }).Count -eq 1
+        $hasPub  = @($res | Where-Object { $_.Confidence -eq 'High' -and $_.Type -eq 'Folder' -and $_.Path -eq $pubAppDir }).Count -eq 1
+        $hasSc   = @($res | Where-Object { $_.Confidence -eq 'High' -and $_.Type -eq 'Shortcut' }).Count -eq 1
+        $hasTask = @($res | Where-Object { $_.Confidence -eq 'High' -and $_.Type -eq 'ScheduledTask' -and $_.Path -eq '\AcmeWidgetUpdater' }).Count -eq 1
+        $hasMed  = @($res | Where-Object { $_.Confidence -eq 'Medium' -and $_.Type -eq 'Folder' -and $_.Path -eq $medDir }).Count -eq 1
+        $sortedHighFirst = ($res.Count -gt 0 -and $res[0].Confidence -eq 'High')
+
+        # Also test Remove-LeftoverItemSafe permanent delete on the temp shortcut & folder
+        $scItem = $res | Where-Object { $_.Type -eq 'Shortcut' } | Select-Object -First 1
+        $rmSc   = Remove-LeftoverItemSafe -Item $scItem -UseRecycleBin $false
+        $rmDone = ($rmSc.Success -and -not (Test-Path -LiteralPath $scItem.Path))
+
+        return ($hasInst -and $hasPub -and $hasSc -and $hasTask -and $hasMed -and $sortedHighFirst -and $rmDone)
+    } finally {
+        if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
